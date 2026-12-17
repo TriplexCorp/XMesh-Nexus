@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import quota_v2_installed_native_live as live
 import quota_v2_native_tls_guest as guest
+from quota_v2_installed_genesis_lease import tls_fixture_expiry
 
 ENV = {
     "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
@@ -25,6 +26,19 @@ def canonical(doc):
     return json.dumps(doc, separators=(",", ":"), sort_keys=True).encode()
 
 class Tests(unittest.TestCase):
+    def test_roster_window_reserves_one_full_revocation_witness(self):
+        now = 1_800_000_000_000
+        # A long cap must not push the fixture past a 120s preflight
+        # that already spent 65s waiting for the other installed Node.
+        self.assertEqual(tls_fixture_expiry(now, now + 55_000, 25_000), now + 48_000)
+        self.assertEqual(tls_fixture_expiry(now, now + 120_000, 25_000), now + 60_000)
+        for minimum in (20_000, 25_000):
+            deadline = now + minimum + 7_000
+            self.assertEqual(tls_fixture_expiry(now, deadline, minimum), now + minimum)
+            for too_early in (deadline - 1, now, now - 1):
+                with self.assertRaisesRegex(AssertionError, "insufficient live SQL roster"):
+                    tls_fixture_expiry(now, too_early, minimum)
+
     def test_harness_guard_refuses_other_scenarios_before_guest_changes(self):
         for key, value in (("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
                            ("XMESH_AUDIT_DISPOSABLE", "0"),
