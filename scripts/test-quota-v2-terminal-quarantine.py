@@ -132,6 +132,50 @@ class TerminalQuarantineTests(unittest.TestCase):
         self.assertEqual(attempted, ["denied"]*24)
         self.assertEqual(self.state(), prior)
 
+    def test_interrupted_writes_late_ack_and_refill_preserve_hold(self):
+        # #109: the same 9-byte precharge can deliver 0, 4 or 9 bytes.
+        # Neither the receiver prefix nor the charge is a terminal proof.
+        def acknowledge(total):
+            with psycopg.connect(DSN) as c:
+                return c.execute(
+                    "SELECT acknowledged_bytes FROM quota_v2_ack(%s,%s,1,%s,%s,%s)",
+                    (self.user, self.epoch, self.meter1, self.reservation1, total)
+                ).fetchone()[0]
+
+        def refill():
+            with psycopg.connect(DSN) as c:
+                return c.execute(
+                    "SELECT ceiling_bytes FROM quota_v2_reserve("
+                    "%s,%s,2,%s,%s,100,0,NOW()+INTERVAL '1 hour')",
+                    (self.user, self.epoch, self.meter2, self.reservation2)
+                ).fetchone()[0]
+
+        before = self.state()
+        for received in (0, 4, 9):
+            self.rejected(total=20 + received)
+            self.assertEqual(refill(), 50)
+            self.assertEqual(self.state(), before)
+
+        # Race real PostgreSQL transactions. Both duplicate and delayed
+        # cumulative reports must preserve the maximum, never add it twice.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            reports = [pool.submit(acknowledge, total) for total in (29, 24, 20, 29)]
+            refunds = [pool.submit(self.rejected, total=total) for total in (20, 24, 29)]
+            topups = [pool.submit(refill) for _ in range(3)]
+            for result in refunds:
+                result.result()
+            self.assertEqual([x.result() for x in topups], [50] * 3)
+            self.assertEqual(max(x.result() for x in reports), 29)
+
+        self.assertEqual(acknowledge(20), 29)
+        self.rejected(total=29)
+        self.assertEqual(refill(), 50)
+        account, leases, receipts = self.state()
+        self.assertEqual(account[:2], (100, 29))
+        self.assertEqual([row[:3] for row in leases], [(1, 29, 50), (2, 0, 50)])
+        self.assertEqual(account[1] + sum(row[2] - row[1] for row in leases), 100)
+        self.assertEqual(receipts, 0)
+
     def test_feature_toggle_does_not_enable_sql_terminal_refunds(self):
         prior = self.state()
         original = os.environ.get("XMESH_QUOTA_V2_ENABLED")
