@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from quota_v2_installed_genesis_lease import canonical, independent_signature, parallel
+from quota_v2_installed_genesis_lease import canonical, independent_signature, parallel, tls_fixture_window
 from quota_v2_installed_namespace_candidate import PROOF, file_digest, reviewed_checkout
 from quota_v2_installed_tls_wal_readback import require_disposable, require_loopback_ingress
 from quota_v2_installed_tls_wal_traffic import isolate_target, verify_isolated_target
@@ -73,46 +73,37 @@ def fixture_authority(db, scope, tag):
     assert root.name.startswith("xmesh-wal.")
     assert Path(os.environ["XMESH_TEST_POLICY_PUBLIC_KEY"]).resolve().parent == root
     assert os.environ["QUOTA_TEST_DSN"].endswith("@127.0.0.1:5432/quota_wal_installed")
-    # The real SQL trigger takes the same exact original-roster locks.
-    # Never change it/extend a signed cap for this fixture.
-    assert scope["requiredLifetimeMs"] == 7000
-    now, = db.execute("SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT").fetchone()
-    cap_end, = db.execute("SELECT min(valid_until_ms) FROM quota_v2_signed_first_cap_outbox WHERE node_id=%s",
-                         (scope["nodeId"],)).fetchone()
-    end = min(now + 60_000, cap_end - 2000)
-    assert end >= now + 25_000, "insufficient live cap horizon for actual TLS rehearsal"
-    payload = dict(schemaVersion=1, kind="xmesh.quota-v2.public-tls-ingress",
-        nodeId=scope["nodeId"], activationReceiptSha256=scope["activationReceiptSha256"],
-        genesisPolicySha256=scope["genesisPolicySha256"], runtimeId=scope["runtimeId"],
-        profileRevision=scope["profileRevision"], issuedAtMs=now, validUntilMs=end, canServePublic=True,
-        bindings=[{"tag":tag,"port":443,"domain":domain(tag)}])
-    message = root / f"native-fixture-authority-{scope['nodeId']}.msg"
-    message.write_bytes(canonical(payload))
-    key_fd = os.memfd_create("xmesh-native-disposable-policy-key", os.MFD_CLOEXEC)
-    try:
-        secret = (core / "node-policy-ed25519.key").read_bytes()
-        assert len(secret) == 32
-        key = bytes.fromhex("302e020100300506032b657004220420") + secret
-        assert os.write(key_fd, key) == len(key)
-        os.lseek(key_fd, 0, os.SEEK_SET)
-        signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-keyform", "DER",
-            "-inkey", f"/proc/self/fd/{key_fd}", "-in", str(message)],
-            pass_fds=(key_fd,), timeout=5).hex()
-    finally:
-        os.close(key_fd)
-    doc = {"algorithm":"Ed25519", "payload":payload, "signature":signature}
-    independent_signature(root, f"native-fixture-authority-{scope['nodeId']}", doc)
-    wire = canonical(doc)
-    signer, = db.execute("SELECT DISTINCT signer_public_key FROM quota_v2_signed_first_cap_outbox WHERE node_id=%s",
-                         (scope["nodeId"],)).fetchone()
-    db.execute("INSERT INTO quota_v2_public_tls_authority_outbox("
-               "node_id,request_challenge,activation_sha256,runtime_id,profile_revision,"
-               "genesis_policy_sha256,signer_public_key,cap_roster_sha256,authority_sha256,"
-               "issued_at_ms,valid_until_ms,signed_envelope)"
-               " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-               (scope["nodeId"], secrets.token_hex(32), scope["activationReceiptSha256"],
-                scope["runtimeId"], scope["profileRevision"], scope["genesisPolicySha256"],
-                signer, scope["capRosterSha256"], hashlib.sha256(wire).hexdigest(), now, end, wire))
+    with tls_fixture_window(db, scope, minimum_ms=25_000) as (now, end, signer):
+        payload = dict(schemaVersion=1, kind="xmesh.quota-v2.public-tls-ingress",
+            nodeId=scope["nodeId"], activationReceiptSha256=scope["activationReceiptSha256"],
+            genesisPolicySha256=scope["genesisPolicySha256"], runtimeId=scope["runtimeId"],
+            profileRevision=scope["profileRevision"], issuedAtMs=now, validUntilMs=end, canServePublic=True,
+            bindings=[{"tag":tag,"port":443,"domain":domain(tag)}])
+        message = root / f"native-fixture-authority-{scope['nodeId']}.msg"
+        message.write_bytes(canonical(payload))
+        key_fd = os.memfd_create("xmesh-native-disposable-policy-key", os.MFD_CLOEXEC)
+        try:
+            secret = (core / "node-policy-ed25519.key").read_bytes()
+            assert len(secret) == 32
+            key = bytes.fromhex("302e020100300506032b657004220420") + secret
+            assert os.write(key_fd, key) == len(key)
+            os.lseek(key_fd, 0, os.SEEK_SET)
+            signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-keyform", "DER",
+                "-inkey", f"/proc/self/fd/{key_fd}", "-in", str(message)],
+                pass_fds=(key_fd,), timeout=5).hex()
+        finally:
+            os.close(key_fd)
+        doc = {"algorithm":"Ed25519", "payload":payload, "signature":signature}
+        independent_signature(root, f"native-fixture-authority-{scope['nodeId']}", doc)
+        wire = canonical(doc)
+        db.execute("INSERT INTO quota_v2_public_tls_authority_outbox("
+                   "node_id,request_challenge,activation_sha256,runtime_id,profile_revision,"
+                   "genesis_policy_sha256,signer_public_key,cap_roster_sha256,authority_sha256,"
+                   "issued_at_ms,valid_until_ms,signed_envelope)"
+                   " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                   (scope["nodeId"], secrets.token_hex(32), scope["activationReceiptSha256"],
+                    scope["runtimeId"], scope["profileRevision"], scope["genesisPolicySha256"],
+                    signer, scope["capRosterSha256"], hashlib.sha256(wire).hexdigest(), now, end, wire))
     return wire
 
 
