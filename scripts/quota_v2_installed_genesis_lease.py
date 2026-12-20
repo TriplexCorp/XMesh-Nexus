@@ -5,6 +5,7 @@ or production ingress. Nexus signs and commits caps from its own confirmed
 leases. The runner independently checks both guests and their PostgreSQL rows.
 """
 import concurrent.futures
+from contextlib import contextmanager
 import copy
 import base64
 import hashlib
@@ -47,6 +48,62 @@ def independent_signature(root, name, doc, domain=b""):
                     "-inkey",os.environ["XMESH_TEST_POLICY_PUBLIC_KEY"],
                     "-in",message,"-sigfile",sig],check=True,timeout=8,
                    stdout=subprocess.DEVNULL)
+
+
+def locked_roster_deadline(db, scope, signer):
+    """Caller holds the same transaction through the guarded outbox INSERT."""
+    # 0169 locks and validates ALL original users. An inner join alone
+    # could silently omit an ineligible user when computing the minimum.
+    locked, = db.execute(
+        "SELECT quota_v2_public_tls_lock_exact_first_roster(%s,%s,%s,%s,%s,%s,%s)",
+        (scope["nodeId"], scope["activationReceiptSha256"], scope["runtimeId"],
+         scope["profileRevision"], scope["genesisPolicySha256"], signer,
+         scope["requiredLifetimeMs"])).fetchone()
+    if locked is not True:
+        raise AssertionError("TLS fixture requires the complete current SQL roster")
+    # 0167 checks three deadlines, including the immutable 120s preflight.
+    # A long-lived first cap need not expire when its preflight does.
+    digest, deadline = db.execute("""
+        SELECT quota_v2_public_tls_sql_roster_digest(%s),
+               min(least(o.valid_until_ms,
+                         (EXTRACT(EPOCH FROM r.valid_until)*1000)::BIGINT,
+                         (EXTRACT(EPOCH FROM pf.expires_at)*1000)::BIGINT))
+          FROM quota_v2_signed_first_cap_outbox o
+          JOIN quota_v2_runtime_admission_preflights pf
+            ON pf.node_id=o.node_id AND pf.request_challenge=o.request_challenge
+          JOIN quota_v2_reservations r ON r.reservation_id=o.reservation_id
+         WHERE o.node_id=%s
+    """, (scope["nodeId"], scope["nodeId"])).fetchone()
+    if deadline is None or digest is None or digest != scope["capRosterSha256"]:
+        raise AssertionError("TLS fixture differs from the locked SQL roster")
+    return deadline
+
+
+def tls_fixture_expiry(now, deadline, minimum_ms):
+    # The revocation gate needs a full 7s witness even at the last poll.
+    # Otherwise preflight expiry could be mistaken for lock contention.
+    end = min(now + 60_000, deadline - 7_000)
+    if end < now + minimum_ms:
+        raise AssertionError("insufficient live SQL roster horizon for TLS rehearsal")
+    return end
+
+
+@contextmanager
+def tls_fixture_window(db, scope, *, minimum_ms):
+    """Pin the disposable policy key and hold 0169 locks until 0170 commits."""
+    assert scope["requiredLifetimeMs"] == 7000
+    der = subprocess.check_output([
+        "openssl", "pkey", "-pubin", "-in", os.environ["XMESH_TEST_POLICY_PUBLIC_KEY"],
+        "-outform", "DER",
+    ], timeout=5)
+    assert len(der) == 44 and der.startswith(bytes.fromhex("302a300506032b6570032100"))
+    signer = der[12:].hex()
+    # Read SQL time AFTER acquiring locks. Release before any guest I/O
+    # or the separate transaction that tests revocation under contention.
+    with db.transaction():
+        deadline = locked_roster_deadline(db, scope, signer)
+        now, = db.execute("SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT").fetchone()
+        yield now, tls_fixture_expiry(now, deadline, minimum_ms), signer
 
 
 def try_signed_lease_pair(guests, db, root, panel, owner, stack, dsn, lab):
@@ -636,61 +693,48 @@ print('verified_without_authority')
     core=Path(os.environ["CORE_DATA_DIR"]).resolve()
     assert core.parent.name.startswith("xmesh-wal.")
     assert Path(os.environ["XMESH_TEST_POLICY_PUBLIC_KEY"]).resolve().parent==core.parent
-    now=db.execute(
-        "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT"
-    ).fetchone()[0]
-    # Keep the disposable authority strictly inside the shortest signed
-    # cap's lifetime. Never relax the SQL gate to accommodate CI timing.
-    cap_end,=db.execute(
-        "SELECT min(valid_until_ms) FROM quota_v2_signed_first_cap_outbox WHERE node_id=%s",
-        (scope["nodeId"],),
-    ).fetchone()
-    authority_end=min(now+60000,cap_end-2000)
-    assert authority_end>=now+20000,"insufficient live cap horizon for revocation rehearsal"
-    authority_payload={
-        "schemaVersion":1,"kind":"xmesh.quota-v2.public-tls-ingress",
-        "nodeId":scope["nodeId"],
-        "activationReceiptSha256":scope["activationReceiptSha256"],
-        "genesisPolicySha256":scope["genesisPolicySha256"],
-        "runtimeId":scope["runtimeId"],"profileRevision":scope["profileRevision"],
-        "issuedAtMs":now,"validUntilMs":authority_end,"canServePublic":True,
-        "bindings":[{"tag":"vless-main","port":443,"domain":"vpn.example.com"}],
-    }
-    message=root/"tls-disposable-authority.message"
-    message.write_bytes(canonical(authority_payload))
-    # Keep the ephemeral test key in an anonymous file descriptor. Never
-    # copy it into the test artifacts, stdout or a persistent key file.
-    key_fd=os.memfd_create("xmesh-disposable-tls-signing-key",os.MFD_CLOEXEC)
-    try:
-        secret=(core/"node-policy-ed25519.key").read_bytes()
-        assert len(secret)==32
-        der=bytes.fromhex("302e020100300506032b657004220420")+secret
-        assert os.write(key_fd,der)==len(der)
-        os.lseek(key_fd,0,os.SEEK_SET)
-        signature=subprocess.check_output([
-            "openssl","pkeyutl","-sign","-rawin","-keyform","DER",
-            "-inkey",f"/proc/self/fd/{key_fd}","-in",str(message),
-        ],pass_fds=(key_fd,),timeout=5).hex()
-    finally:
-        os.close(key_fd)
-    authority_doc={"algorithm":"Ed25519","payload":authority_payload,"signature":signature}
-    independent_signature(root,"tls-disposable-authority",authority_doc)
-    wire=canonical(authority_doc)
-    poll["authoritySha256"]=hashlib.sha256(wire).hexdigest()
-    signer=db.execute(
-        "SELECT DISTINCT signer_public_key FROM quota_v2_signed_first_cap_outbox WHERE node_id=%s",
-        (scope["nodeId"],)
-    ).fetchone()[0]
-    db.execute(
-        "INSERT INTO quota_v2_public_tls_authority_outbox("
-        "node_id,request_challenge,activation_sha256,runtime_id,profile_revision,"
-        "genesis_policy_sha256,signer_public_key,cap_roster_sha256,authority_sha256,"
-        "issued_at_ms,valid_until_ms,signed_envelope)"
-        " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-        (scope["nodeId"],secrets.token_hex(32),scope["activationReceiptSha256"],
-         scope["runtimeId"],scope["profileRevision"],scope["genesisPolicySha256"],
-         signer,scope["capRosterSha256"],poll["authoritySha256"],now,authority_end,wire)
-    )
+    with tls_fixture_window(db, scope, minimum_ms=20_000) as (now, authority_end, signer):
+        authority_payload={
+            "schemaVersion":1,"kind":"xmesh.quota-v2.public-tls-ingress",
+            "nodeId":scope["nodeId"],
+            "activationReceiptSha256":scope["activationReceiptSha256"],
+            "genesisPolicySha256":scope["genesisPolicySha256"],
+            "runtimeId":scope["runtimeId"],"profileRevision":scope["profileRevision"],
+            "issuedAtMs":now,"validUntilMs":authority_end,"canServePublic":True,
+            "bindings":[{"tag":"vless-main","port":443,"domain":"vpn.example.com"}],
+        }
+        message=root/"tls-disposable-authority.message"
+        message.write_bytes(canonical(authority_payload))
+        # Keep the ephemeral test key in an anonymous file descriptor. Never
+        # copy it into the test artifacts, stdout or a persistent key file.
+        key_fd=os.memfd_create("xmesh-disposable-tls-signing-key",os.MFD_CLOEXEC)
+        try:
+            secret=(core/"node-policy-ed25519.key").read_bytes()
+            assert len(secret)==32
+            der=bytes.fromhex("302e020100300506032b657004220420")+secret
+            assert os.write(key_fd,der)==len(der)
+            os.lseek(key_fd,0,os.SEEK_SET)
+            signature=subprocess.check_output([
+                "openssl","pkeyutl","-sign","-rawin","-keyform","DER",
+                "-inkey",f"/proc/self/fd/{key_fd}","-in",str(message),
+            ],pass_fds=(key_fd,),timeout=5).hex()
+        finally:
+            os.close(key_fd)
+        authority_doc={"algorithm":"Ed25519","payload":authority_payload,"signature":signature}
+        independent_signature(root,"tls-disposable-authority",authority_doc)
+        wire=canonical(authority_doc)
+        poll["authoritySha256"]=hashlib.sha256(wire).hexdigest()
+        db.execute(
+            "INSERT INTO quota_v2_public_tls_authority_outbox("
+            "node_id,request_challenge,activation_sha256,runtime_id,profile_revision,"
+            "genesis_policy_sha256,signer_public_key,cap_roster_sha256,authority_sha256,"
+            "issued_at_ms,valid_until_ms,signed_envelope)"
+            " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (scope["nodeId"],secrets.token_hex(32),scope["activationReceiptSha256"],
+             scope["runtimeId"],scope["profileRevision"],scope["genesisPolicySha256"],
+             signer,scope["capRosterSha256"],poll["authoritySha256"],now,authority_end,wire)
+        )
+
     def assert_tls_witness(revoked=False):
         poll["challenge"]=secrets.token_hex(32)
         code,witness=guest_a.request(revocation_path,poll)
@@ -760,6 +804,10 @@ else:
         assert_tls_witness(revoked=True)
         assert_installed_revocation_watch(False)
         now, = db.execute("SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT").fetchone()
+        cap_end, = db.execute(
+            "SELECT min(valid_until_ms) FROM quota_v2_signed_first_cap_outbox WHERE node_id=%s",
+            (scope["nodeId"],),
+        ).fetchone()
         assert min(authority_end, cap_end - 7000)>now, "revocation must precede expiry"
         blocker.rollback()
     assert_tls_witness()

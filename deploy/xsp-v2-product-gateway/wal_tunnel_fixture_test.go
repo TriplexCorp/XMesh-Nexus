@@ -120,7 +120,7 @@ func TestServeWALTunnelFixture(t *testing.T) {
 			os.Getenv("XSP_V2_PRODUCT_AGENT_PIN") != "" {
 			t.Fatal("retirement possession requires the isolated hosted native-live lab")
 		}
-		candidate := releaseIdentity{"control-v6.0.39", "0d21b43093c004616308a2b1b873fd21375441dc", "210db5cc2e03eb06c7769f6054dce0cbdf123b4095eb232de5e8d45745258a80"}
+		candidate := releaseIdentity{"control-v6.0.39", "91aee3d52cd6f4da603aae0e376ebd77bd96218f", "3a213d147c0e8a8d56e4df6f9e61b905c4db2014ce3fbda9e06f09a02139a569"}
 		if !matchesReleasePin(candidate, os.Getenv("XSP_V2_PRODUCT_WAL_CANDIDATE_PIN")) {
 			t.Fatal("exact reviewed retirement possession candidate required")
 		}

@@ -6,14 +6,19 @@ cryptographic proof. Actual Nexus -> Node Ed25519 verification is tested in
 quota-v2-public-tls-contract.yml. A positive row here must NEVER open a port:
 only a future authenticated, serialized, process-attested issuer can do that.
 """
+import base64
 import hashlib
 import json
 import os
+from pathlib import Path
+import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 import psycopg
+from quota_v2_installed_genesis_lease import locked_roster_deadline, tls_fixture_window
 
 DSN = os.environ.get("QUOTA_TEST_DSN", "")
 if (os.environ.get("XMESH_AUDIT_DISPOSABLE") != "1"
@@ -332,7 +337,7 @@ class FirstGenesisPublicTlsSqlCandidates(unittest.TestCase):
         self.store_cap()
 
     def authority_fixture(self, conn, *, challenge="7"*64, roster=None,
-                          change=None, issued_offset=0):
+                          change=None, issued_offset=0, window=None):
         # The SQL guard is NOT a cryptographic verifier. Use only syntactic
         # signatures in this disposable test, never in any real issuer.
         rows = conn.execute(
@@ -352,19 +357,20 @@ class FirstGenesisPublicTlsSqlCandidates(unittest.TestCase):
         now = conn.execute(
             "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT"
         ).fetchone()[0]+issued_offset
+        now, end = window if window is not None else (now, now + 7000)
         payload = {
             "schemaVersion":1,"kind":"xmesh.quota-v2.public-tls-ingress",
             "nodeId":self.node,"activationReceiptSha256":self.activation,
             "runtimeId":self.runtime,"profileRevision":self.profile,
             "genesisPolicySha256":self.policy,"issuedAtMs":now,
-            "validUntilMs":now+7000,"canServePublic":True,
+            "validUntilMs":end,"canServePublic":True,
             "bindings":[{"tag":"vless-main","port":443,"domain":"vpn.example.com"}],
         }
         payload.update(change or {})
         wire=canonical({"algorithm":"Ed25519","payload":payload,"signature":"3"*128})
         args=(self.node,challenge,self.activation,self.runtime,self.profile,
               self.policy,self.signer,digest if roster is None else roster,
-              hashlib.sha256(wire).hexdigest(),now,now+7000,wire)
+              hashlib.sha256(wire).hexdigest(),now,end,wire)
         return args
 
     def insert_authority(self, conn, args):
@@ -376,6 +382,52 @@ class FirstGenesisPublicTlsSqlCandidates(unittest.TestCase):
             " VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
             " RETURNING signed_envelope",args
         ).fetchone()[0]
+
+    def tls_scope(self, conn):
+        digest, = conn.execute(
+            "SELECT quota_v2_public_tls_sql_roster_digest(%s)", (self.node,)
+        ).fetchone()
+        return dict(nodeId=self.node, activationReceiptSha256=self.activation,
+                    runtimeId=self.runtime, profileRevision=self.profile,
+                    genesisPolicySha256=self.policy, capRosterSha256=digest,
+                    requiredLifetimeMs=7000)
+
+    def test_installed_fixture_uses_locked_preflight_and_keeps_real_insert_guard(self):
+        self.armed()
+        with psycopg.connect(DSN, autocommit=True) as db, tempfile.TemporaryDirectory() as tmp:
+            scope = self.tls_scope(db)
+            # Syntactic public key matching this SQL-only test. No private key.
+            der = bytes.fromhex("302a300506032b6570032100" + self.signer)
+            pem = Path(tmp) / "fixture.pub"
+            pem.write_bytes(b"-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der)
+                            + b"\n-----END PUBLIC KEY-----\n")
+            expires, = db.execute(
+                "SELECT (EXTRACT(EPOCH FROM expires_at)*1000)::BIGINT "
+                "FROM quota_v2_runtime_admission_preflights WHERE node_id=%s",
+                (self.node,)).fetchone()
+            with db.transaction():
+                self.assertEqual(locked_roster_deadline(db, scope, self.signer), expires)
+                with self.assertRaisesRegex(AssertionError, "locked SQL roster"):
+                    locked_roster_deadline(db, dict(scope, capRosterSha256="0"*64), self.signer)
+                with self.assertRaisesRegex(AssertionError, "complete current SQL roster"):
+                    locked_roster_deadline(db, scope, "0"*64)
+            # Cap and lease last much longer. Going past just the preflight
+            # must fail in 0170, even with a complete matching user roster.
+            now, = db.execute("SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT").fetchone()
+            args = self.authority_fixture(db, window=(now, now + 120_000))
+            with self.assertRaisesRegex(psycopg.errors.InvalidParameterValue,
+                                        "TLS authority has no current complete SQL roster"):
+                self.insert_authority(db, args)
+            with patch.dict(os.environ, {"XMESH_TEST_POLICY_PUBLIC_KEY": str(pem)}):
+                with tls_fixture_window(db, scope, minimum_ms=25_000) as (now, end, signer):
+                    self.assertEqual(signer, self.signer)
+                    self.assertEqual(end, min(now + 60_000, expires - 7_000))
+                    args = self.authority_fixture(db, window=(now, end))
+                    self.assertEqual(self.insert_authority(db, args), args[-1])
+            with psycopg.connect(DSN) as other:
+                self.assertEqual(other.execute(
+                    "SELECT signed_envelope FROM quota_v2_public_tls_authority_outbox "
+                    "WHERE node_id=%s", (self.node,)).fetchall(), [(args[-1],)])
 
     def test_authority_storage_requires_locked_complete_roster_and_exact_bytes(self):
         with psycopg.connect(DSN) as conn:
@@ -444,6 +496,9 @@ class FirstGenesisPublicTlsSqlCandidates(unittest.TestCase):
         self.assertEqual([row[0] for row in self.candidates()], [self.user])
         self.assertIs(self.exact_roster(), False,
                       "one eligible client cannot authorize a shared TLS roster")
+        with psycopg.connect(DSN) as db:
+            with self.assertRaisesRegex(AssertionError, "complete current SQL roster"):
+                locked_roster_deadline(db, self.tls_scope(db), self.signer)
 
     def test_duplicate_original_genesis_user_denies_complete_roster(self):
         self.seed(duplicate_user=True)
