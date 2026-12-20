@@ -28,7 +28,8 @@ INSTALLED = Path("/opt/xmesh-node/experiments/quota-v2-physical-stop")
 STATE = "/var/lib/xmesh-xray-sync"
 SOURCE = "/opt/xmesh-ci-namespace-source"
 TARGET = "1.1.1.1"
-PAYLOAD = bytes(range(256)) * 64
+PREFIX = bytes(range(256)) * 48
+TAIL_SIZE = 4096
 PORT = 443
 ROUTE_ROOT = Path("/run/xmesh-quota-v2-public-tls")
 CA = Path("/usr/local/share/ca-certificates/xmesh-native-ci.crt")
@@ -363,12 +364,17 @@ def supervisor(panel, node, user, tag, identity, echo_port, relay_fd, broker_pid
                     client.settimeout(4)
                     header = (b"\x00" + uuid.UUID(identity).bytes + b"\x00\x01" +
                               struct.pack(">H", echo_port) + b"\x01" + socket.inet_aton(TARGET))
-                    client.sendall(header + PAYLOAD)
+                    client.sendall(header + PREFIX)
                     response = exact(client, 2)
                     assert response[0] == 0
                     if response[1]:
                         exact(client, response[1])
-                    assert exact(client, len(PAYLOAD)) == PAYLOAD
+                    assert exact(client, len(PREFIX)) == PREFIX
+                    # Keep total payload constant for the per-direction WAL checks.
+                    # Only the actual peer can return this fresh final block.
+                    tail = os.urandom(TAIL_SIZE)
+                    client.sendall(tail)
+                    assert exact(client, TAIL_SIZE) == tail
                     assert monitor.check_stop_only() is None
                     print("native_tls_spent", flush=True)
                     # Runner holds the real SQL account row after both
@@ -403,9 +409,10 @@ def supervisor(panel, node, user, tag, identity, echo_port, relay_fd, broker_pid
 
 
 ECHO = r"""
-import socket,sys
+import socket,sys,time
 target=sys.argv[1]
-payload=bytes(range(256))*64
+payload=bytes(range(256))*48
+tail_size=4096
 with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
     listener.settimeout(30)
     listener.bind((target,0))
@@ -421,6 +428,26 @@ with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
             received+=block
             conn.sendall(block)
         assert received==payload
+        # MSG_PEEK leaves these bytes queued. Never concatenate overlapping
+        # peeks or echo a partial prefix while waiting for the whole block.
+        deadline=time.monotonic()+5
+        while True:
+            tail=conn.recv(tail_size,socket.MSG_PEEK)
+            assert tail, "EOF before queued tail"
+            if len(tail)==tail_size:
+                break
+            assert time.monotonic()<deadline, "incomplete queued tail"
+            time.sleep(.005)
+        conn.sendall(tail)
+        # Parent releases this read only after the supervisor has verified
+        # the signed revocation, child exit and listener closure.
+        assert sys.stdin.readline()=="verified-stop\n"
+        drained=bytearray()
+        while len(drained)<tail_size:
+            block=conn.recv(tail_size-len(drained))
+            assert block, "queued tail lost across stop"
+            drained+=block
+        assert drained==tail
         try:
             assert conn.recv(1)==b""
         except ConnectionResetError:
@@ -440,7 +467,8 @@ def serve(panel, node, user, tag, identity):
     floor = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text()
     with ExitStack() as stack:
         echo = subprocess.Popen([sys.executable, "-I", "-B", "-c", ECHO, TARGET],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stack.callback(echo.stdin.close)
         stack.callback(stop, echo)
         assert select.select([echo.stdout], [], [], 5)[0]
         port = int(echo.stdout.readline())
@@ -462,9 +490,13 @@ def serve(panel, node, user, tag, identity):
                 child.wait(timeout=5)
                 break
         assert child.wait(timeout=3) == 0
+        echo.stdin.write("verified-stop\n")
+        echo.stdin.flush()
         assert echo.wait(timeout=5) == 0, echo.stderr.read()
         assert echo.stdout.readline().strip() == "actual_guarded_echo_stopped"
         assert Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text() == floor
+        print(f"NONFINAL node={node} tag={tag} received=16384 queued_at_stop=4096 drained_after_stop=4096",
+              file=sys.stderr, flush=True)
         print("native_tls_guest_verified", flush=True)
 
 
