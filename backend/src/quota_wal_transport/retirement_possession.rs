@@ -343,6 +343,68 @@ mod tests {
         }
     }
 
+    // Only the disposable installed runner can supply this complete input.
+    // The test process reads a single bounded pipe and writes no artifact.
+    #[test]
+    #[ignore = "requires two installed Nodes and independently collected SQL history"]
+    fn installed_sql_scope() {
+        use std::io::Read;
+
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(65_537)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() <= 65_536);
+        let evidence: Value = serde_json::from_slice(&bytes).unwrap();
+        let history = &evidence["history"];
+        let key = |name: &str| {
+            let raw: [u8; 32] = hex::decode(evidence[name].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            VerifyingKey::from_bytes(&raw).unwrap()
+        };
+        let node_key = key("nodeKey");
+        let policy_key = key("policyKey");
+        let users: Vec<i64> = serde_json::from_value(evidence["users"].clone()).unwrap();
+        let scope = Scope {
+            node: history["nodeId"].as_i64().unwrap(),
+            activation: history["activationReceiptSha256"].as_str().unwrap(),
+            node_key: &node_key,
+            policy_key: &policy_key,
+            runtime: history["runtimeId"].as_str().unwrap(),
+            container: history["containerId"].as_str().unwrap(),
+            pid: history["hostPid"].as_i64().unwrap(),
+            started_at: history["startedAt"].as_str().unwrap(),
+            genesis: history["genesisPolicySha256"].as_str().unwrap(),
+            profile: history["profileRevision"].as_str().unwrap(),
+            roster: history["capRosterSha256"].as_str().unwrap(),
+            users: &users,
+            witness_user: history["userId"].as_i64().unwrap(),
+            sequence: history["inventorySequence"].as_i64().unwrap(),
+            inventory: history["inventorySha256"].as_str().unwrap(),
+            inventory_tail: history["inventoryTailDigest"].as_str().unwrap(),
+            charge_heads: history["committedChargeHeadsSha256"].as_str().unwrap(),
+        };
+        let archive = evidence["archive"].as_str().unwrap().as_bytes();
+        let proof = evidence["proof"].as_str().unwrap().as_bytes();
+        let peer = evidence["peer"].as_str().unwrap().as_bytes();
+        let verified = verify(archive, proof, &scope).unwrap();
+        assert_eq!(verified.archive_sha256, sha256(archive));
+        assert_eq!(verified.node, scope.node);
+        assert_eq!(verified.runtime, scope.runtime);
+        assert_ne!(proof, peer);
+        assert!(verify(archive, peer, &scope).is_err());
+        let wrong = Scope {
+            pid: scope.pid.checked_add(1).unwrap(),
+            ..scope
+        };
+        assert!(verify(archive, proof, &wrong).is_err());
+        println!("XMESH_INSTALLED_POSSESSION_ONLY_OK");
+    }
+
     #[test]
     fn python_vector_verifies_exact_possession_only() {
         let f = Fixture::new();
