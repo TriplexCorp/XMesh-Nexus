@@ -196,6 +196,16 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: cargo build --manifest-path backend/Cargo.toml --bin xmesh-api
+      - name: Build test-only Rust verifier for the enrolled archive pair
+        if: matrix.scenario == 'public-tls-native-live'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          runner=$(cargo test --manifest-path backend/Cargo.toml --bin xmesh-api --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')
+          test -x "$runner"
+          echo "XMESH_INSTALLED_RUST_TEST=$runner" >> "$GITHUB_ENV"
       - name: Build the pinned older Nexus for schema downgrade verification
         if: matrix.scenario == 'agent-sigkill'
         env:
