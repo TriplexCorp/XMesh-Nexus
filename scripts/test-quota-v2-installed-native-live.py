@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,34 @@ def canonical(doc):
     return json.dumps(doc, separators=(",", ":"), sort_keys=True).encode()
 
 class Tests(unittest.TestCase):
+    def test_queued_tail_requires_verified_stop_and_exact_eof(self):
+        for release, extra, success in ((b"verified-stop\n", b"", True),
+                                        (b"", b"", False),
+                                        (b"verified-stop\n", b"!", False)):
+            with self.subTest(release=release, extra=extra):
+                with subprocess.Popen(
+                        [sys.executable, "-I", "-B", "-c", guest.ECHO, "127.0.0.1"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE) as echo:
+                    try:
+                        port = int(echo.stdout.readline())
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                            client.sendall(guest.PREFIX)
+                            self.assertEqual(guest.exact(client, len(guest.PREFIX)), guest.PREFIX)
+                            tail = os.urandom(guest.TAIL_SIZE)
+                            client.sendall(tail[:137])
+                            self.assertFalse(select.select([client], [], [], .05)[0])
+                            client.sendall(tail[137:])
+                            self.assertEqual(guest.exact(client, len(tail)), tail)
+                            client.sendall(extra)
+                            client.shutdown(socket.SHUT_WR)
+                            self.assertIsNone(echo.poll())
+                            out, err = echo.communicate(release, timeout=5)
+                        self.assertEqual(echo.returncode == 0, success, err)
+                        self.assertEqual(out, b"actual_guarded_echo_stopped\n" if success else b"")
+                    finally:
+                        guest.stop(echo)
+
     def test_roster_window_reserves_one_full_revocation_witness(self):
         now = 1_800_000_000_000
         # A long cap must not push the fixture past a 120s preflight
