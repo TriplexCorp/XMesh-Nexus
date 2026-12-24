@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
+      - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
       - 'scripts/quota_v2_prepared_registration.py'
       - 'scripts/quota_v2_external_wal_witness.py'
@@ -23,6 +25,8 @@ on:
     branches: [main]
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
+      - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
       - 'scripts/quota_v2_prepared_registration.py'
       - 'scripts/quota_v2_external_wal_witness.py'
@@ -88,6 +92,17 @@ jobs:
           python3 scripts/test-quota-v2-stop-chain-audit.py
           python3 scripts/test-quota-v2-rollover-audit.py
           echo 'Nexus independently validates signed Node v2 stop and conservative rollover prepare; no unlock or refunds'
+      - name: Check out the isolated outcome signer fixture
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          repository: TriplexCorp/XMesh-Node
+          ref: a1b83def547a48ca835e97dd826f5b5504c2d7aa
+          path: .ci-outcome-node
+      - name: Authenticate detached outcomes without inferring delivery
+        run: |
+          test "$(git -C .ci-outcome-node rev-parse HEAD)" = "a1b83def547a48ca835e97dd826f5b5504c2d7aa"
+          python3 scripts/test-quota-v2-outcome-audit.py
       - name: Apply hypothetical SQL accounting + permanent production quarantine
         run: |
           python3 -m pip install 'psycopg[binary]==3.2.3' --break-system-packages
