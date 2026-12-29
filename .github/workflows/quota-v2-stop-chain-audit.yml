@@ -4,6 +4,9 @@ on:
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
       - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/quota_v2_outcome_ledger.sql'
+      - 'scripts/quota_v2_outcome_ledger.py'
+      - 'scripts/test-quota-v2-outcome-ledger.py'
       - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
       - 'scripts/quota_v2_prepared_registration.py'
@@ -26,6 +29,9 @@ on:
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
       - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/quota_v2_outcome_ledger.sql'
+      - 'scripts/quota_v2_outcome_ledger.py'
+      - 'scripts/test-quota-v2-outcome-ledger.py'
       - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
       - 'scripts/quota_v2_prepared_registration.py'
@@ -137,3 +143,18 @@ jobs:
         run: |
           python3 -m py_compile scripts/quota_v2_external_wal_witness.py scripts/test-quota-v2-external-wal-witness.py
           python3 scripts/test-quota-v2-external-wal-witness.py
+      - name: Race signed outcomes and recover after restarting disposable PostgreSQL
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          evidence="$(mktemp -d "$RUNNER_TEMP/outcome.XXXXXXXX")"
+          python3 scripts/test-quota-v2-outcome-ledger.py prepare "$evidence"
+          docker restart "$PG_SERVICE"
+          for attempt in {1..60}; do
+            if docker exec "$PG_SERVICE" pg_isready -U quota_test -d quota_test; then
+              break
+            fi
+            sleep 1
+          done
+          python3 scripts/test-quota-v2-outcome-ledger.py recover "$evidence"
