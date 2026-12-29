@@ -33,6 +33,12 @@ rollover_audit = importlib.util.module_from_spec(rollover_spec)
 rollover_spec.loader.exec_module(rollover_audit)
 
 
+outcome_spec = importlib.util.spec_from_file_location(
+    "independent_outcome_fixture", ROOT / "scripts/test-quota-v2-outcome-audit.py")
+outcome = importlib.util.module_from_spec(outcome_spec)
+outcome_spec.loader.exec_module(outcome)
+
+
 class SignedStopIsNotSettlementTests(unittest.TestCase):
     def setUp(self):
         self.fixture = fixture_module.IndependentStopAuditTests(
@@ -124,6 +130,48 @@ class SignedStopIsNotSettlementTests(unittest.TestCase):
                 self.assertEqual(self.state(),original)
         self.assertEqual(self.state(),original)
 
+
+    def test_signed_outcome_replays_never_change_reservation(self):
+        f = self.fixture
+        cp = f.observation["payload"]["checkpoint"]
+        args = (f.raw(f.observation), f.raw(f.stop), f.pub, self.scope,
+                fixture_module.EXPECTED_INBOUND_ROSTER)
+        before = self.state()
+        self.assertEqual(before[1:], ((200, 500), 0))
+        _, archive, binding = outcome.signed_outcomes(f)
+        first = outcome.audit.verify(archive, binding, *args)
+        anchor = first["outcomeReplaySha256"]
+        self.assertEqual(outcome.audit.verify_replay(anchor, archive, binding, *args), first)
+        _, changed, signed = outcome.signed_outcomes(f, unclaimed=0, uncertain=0)
+        second = outcome.audit.verify(changed, signed, *args)
+        with self.assertRaisesRegex(ValueError, "conflicting signed outcome"):
+            outcome.audit.verify_replay(anchor, changed, signed, *args)
+
+        for report, proof in ((first, binding), (second, signed), (first, binding)):
+            self.assertFalse(report["applicationDeliveryVerified"])
+            self.assertFalse(report["finalMeterVerified"])
+            self.assertFalse(report["settlementEligible"])
+            self.assertEqual(report["refundableBytes"], 0)
+            observed = report["observedRawBytesForAudit"]
+            self.assertEqual(observed, 140)
+            # Even a correct detached signature and zero diagnostic uncertainty
+            # cannot authorize a credit. Try both digests and the replay key.
+            for digest in (report["authenticatedOutcomeArchiveSha256"],
+                           hashlib.sha256(proof).hexdigest(), report["outcomeReplaySha256"]):
+                for total in (observed, 200, 500):
+                    with self.subTest(digest=digest, total=total):
+                        with self.assertRaises(psycopg.Error) as denied:
+                            with psycopg.connect(DSN) as c:
+                                c.execute(
+                                    "SELECT * FROM quota_v2_settle_verified_terminal"
+                                    "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                                    (self.user, self.epoch, self.node, self.meter,
+                                     self.reservation, self.request, self.scope["revision"],
+                                     cp["runtimeId"], digest, total))
+                        self.assertEqual(denied.exception.sqlstate, "42501")
+                        self.assertIn("terminal settlement is quarantined",
+                                      denied.exception.diag.message_primary)
+                        self.assertEqual(self.state(), before)
 
     def test_real_signed_rollover_proposal_still_cannot_settle_a_byte(self):
         """An authenticated prepare is never an acknowledgment/refund."""

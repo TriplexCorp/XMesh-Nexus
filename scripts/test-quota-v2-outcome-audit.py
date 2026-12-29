@@ -26,6 +26,27 @@ sys.stdout.buffer.write(bind(a.read_bytes(), o.read_bytes(), 27, pub, key))
 """
 
 
+def signed_outcomes(f, *, unclaimed=3, uncertain=4):
+    obs = f.raw(f.observation)
+    cp = f.observation["payload"]["checkpoint"]
+    doc = {"version": 1, "settlementEligible": False, "checkpoint": cp,
+           "reads": {}, "writes": {}}
+    for row in cp["inboundMeters"]:
+        prefix = "user>>>" + row["email"] + ">>>traffic>>>"
+        doc["reads"][prefix + "uplink"] = {
+            "chargedBytes": row["uplinkBytes"], "claimedBytes": row["uplinkBytes"] - unclaimed, "invalid": False}
+        doc["writes"][prefix + "downlink"] = {
+            "returnedBytes": row["downlinkBytes"] - uncertain, "uncertainBytes": uncertain, "invalid": False}
+    archive = f.raw(doc).replace(b">", b"\\u003e")
+    a, o = f.root / "archive", f.root / "obs"
+    a.write_bytes(archive)
+    o.write_bytes(obs)
+    binding = subprocess.check_output(
+        [sys.executable, "-I", "-c", ISSUE, a, o, f.pub, f.key],
+        cwd=fixture.ROOT / ".ci-outcome-node", timeout=15)
+    return doc, archive, binding
+
+
 class OutcomeAuditTests(unittest.TestCase):
     def setUp(self):
         f = fixture.IndependentStopAuditTests()
@@ -33,22 +54,7 @@ class OutcomeAuditTests(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         self.f = f
         self.obs, self.stop = f.raw(f.observation), f.raw(f.stop)
-        self.cp = f.observation["payload"]["checkpoint"]
-        self.doc = {"version": 1, "settlementEligible": False, "checkpoint": self.cp,
-                    "reads": {}, "writes": {}}
-        for row in self.cp["inboundMeters"]:
-            prefix = "user>>>" + row["email"] + ">>>traffic>>>"
-            self.doc["reads"][prefix + "uplink"] = {
-                "chargedBytes": row["uplinkBytes"], "claimedBytes": row["uplinkBytes"]-3, "invalid": False}
-            self.doc["writes"][prefix + "downlink"] = {
-                "returnedBytes": row["downlinkBytes"]-4, "uncertainBytes": 4, "invalid": False}
-        self.archive = f.raw(self.doc).replace(b">", b"\\u003e")
-        a, o = f.root / "archive", f.root / "obs"
-        a.write_bytes(self.archive)
-        o.write_bytes(self.obs)
-        self.binding = subprocess.check_output(
-            [sys.executable, "-I", "-c", ISSUE, a, o, f.pub, f.key],
-            cwd=fixture.ROOT / ".ci-outcome-node", timeout=15)
+        self.doc, self.archive, self.binding = signed_outcomes(f)
 
     def verify(self, **changes):
         args = dict(raw_archive=self.archive, raw_binding=self.binding, raw_observation=self.obs,
@@ -65,6 +71,26 @@ class OutcomeAuditTests(unittest.TestCase):
         for key in ("finalMeterVerified", "settlementEligible", "applicationDeliveryVerified"):
             self.assertIs(result[key], False)
         self.assertEqual(result["refundableBytes"], 0)
+
+    def test_valid_but_different_diagnostics_are_not_a_replay(self):
+        first = self.verify()
+        anchor = first["outcomeReplaySha256"]
+        args = (self.obs, self.stop, self.f.pub, fixture.SCOPE, fixture.EXPECTED_INBOUND_ROSTER)
+        self.assertEqual(audit.verify_replay(anchor, self.archive, self.binding, *args), first)
+        for missing in (None, "", True, "f"*63):
+            with self.assertRaises(ValueError):
+                audit.verify_replay(missing, self.archive, self.binding, *args)
+        for unclaimed, uncertain in ((0, 0), (3, 5), (4, 4)):
+            with self.subTest(unclaimed=unclaimed, uncertain=uncertain):
+                _, raw, binding = signed_outcomes(self.f, unclaimed=unclaimed, uncertain=uncertain)
+                second = audit.verify(raw, binding, *args)
+                self.assertEqual(second["observedRawBytesForAudit"], first["observedRawBytesForAudit"])
+                self.assertEqual(second["unclaimedReadBytesForAudit"], unclaimed * 2)
+                self.assertEqual(second["uncertainWriteBytesForAudit"], uncertain * 2)
+                self.assertFalse(second["settlementEligible"])
+                with self.assertRaisesRegex(ValueError, "conflicting signed outcome"):
+                    audit.verify_replay(anchor, raw, binding, *args)
+        self.assertEqual(audit.verify_replay(anchor, self.archive, self.binding, *args), first)
 
     def test_wrong_bytes_signature_scope_or_roster(self):
         env = json.loads(self.binding)

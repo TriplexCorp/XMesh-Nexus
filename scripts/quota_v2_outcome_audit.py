@@ -59,7 +59,26 @@ def verify(raw_archive, raw_binding, raw_observation, raw_stop, public_key, scop
         uncertain += unknown
     if any(totals.values()):
         raise ValueError("missing charged counter")
-    return dict(report, authenticatedOutcomeArchiveSha256=expected["archiveSha256"],
+    # Keep alongside the first accepted audit result in trusted caller state.
+    # This fingerprint never comes from the Node as a trusted replay anchor.
+    fingerprint = hashlib.sha256(chain._canonical({
+        "kind": "xmesh.quota-v2.nonfinal-outcome-replay.v1",
+        "binding": hashlib.sha256(raw_binding).hexdigest(),
+        "stop": hashlib.sha256(raw_stop).hexdigest(),
+    })).hexdigest()
+    return dict(report, outcomeReplaySha256=fingerprint,
+                authenticatedOutcomeArchiveSha256=expected["archiveSha256"],
                 unclaimedReadBytesForAudit=unclaimed, uncertainWriteBytesForAudit=uncertain,
                 applicationDeliveryVerified=False, finalMeterVerified=False,
                 settlementEligible=False, refundableBytes=0)
+
+
+def verify_replay(previous_sha256, raw_archive, raw_binding, raw_observation, raw_stop,
+                  public_key, scope, roster):
+    """Require a previously retained Nexus fingerprint for this reservation."""
+    if type(previous_sha256) is not str or not chain.HEX64.fullmatch(previous_sha256):
+        raise ValueError("missing trusted outcome replay fingerprint")
+    current = verify(raw_archive, raw_binding, raw_observation, raw_stop, public_key, scope, roster)
+    if current["outcomeReplaySha256"] != previous_sha256:
+        raise ValueError("conflicting signed outcome replay")
+    return current

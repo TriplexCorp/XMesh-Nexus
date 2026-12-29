@@ -432,26 +432,6 @@ fn signed_cdn_matches_sql(signed: &Value, expected_cdn: i64, shared: i64) -> boo
     expected_cdn >= 0 && expected_cdn <= shared && signed.as_i64() == Some(expected_cdn)
 }
 
-#[cfg(test)]
-mod immutable_first_cdn_outbox_tests {
-    use super::signed_cdn_matches_sql;
-    use serde_json::json;
-
-    #[test]
-    fn signed_mixed_cap_replays_exactly_its_small_sql_funded_cdn_hold() {
-        assert!(signed_cdn_matches_sql(&json!(512), 512, 4_096));
-        assert!(signed_cdn_matches_sql(&json!(0), 0, 4_096));
-        assert!(signed_cdn_matches_sql(&json!(4_096), 4_096, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(4_096), 512, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(512), 513, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(513), 512, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(512), -1, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(512), 4_097, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(-1), -1, 4_096));
-        assert!(!signed_cdn_matches_sql(&json!(null), 512, 4_096));
-    }
-}
-
 fn verified_outbox(
     state: &AppState,
     req: &Request,
@@ -785,4 +765,24 @@ async fn lock_first_lease(
     .await?;
 
     Ok(lease)
+}
+
+#[cfg(test)]
+mod immutable_first_cdn_outbox_tests {
+    use super::signed_cdn_matches_sql;
+    use serde_json::json;
+
+    #[test]
+    fn signed_mixed_cap_replays_exactly_its_small_sql_funded_cdn_hold() {
+        assert!(signed_cdn_matches_sql(&json!(512), 512, 4_096));
+        assert!(signed_cdn_matches_sql(&json!(0), 0, 4_096));
+        assert!(signed_cdn_matches_sql(&json!(4_096), 4_096, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(4_096), 512, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(512), 513, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(513), 512, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(512), -1, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(512), 4_097, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(-1), -1, 4_096));
+        assert!(!signed_cdn_matches_sql(&json!(null), 512, 4_096));
+    }
 }
