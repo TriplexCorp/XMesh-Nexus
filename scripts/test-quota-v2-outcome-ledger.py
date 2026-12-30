@@ -1,9 +1,11 @@
 """Two-process, PostgreSQL-restart regression for signed nonfinal outcomes."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import unittest
@@ -40,6 +42,7 @@ def started():
 
 def check(root, phase):
     test = unittest.TestCase()
+    rust = os.environ.get("OUTCOME_FIRST_WRITER") == "rust"
     if phase == "prepare":
         spec = importlib.util.spec_from_file_location(
             "sql_fixture", HERE / "test-quota-v2-signed-nonfinal-sql-isolation.py")
@@ -57,6 +60,16 @@ def check(root, phase):
                 _, archive, binding = fixture.outcome.signed_outcomes(f, unclaimed=count)
                 (root / f"archive{i}").write_bytes(archive)
                 (root / f"binding{i}").write_bytes(binding)
+            if rust:
+                # A valid signature alone cannot rescue ambiguous or inconsistent evidence.
+                doc = json.loads(archive)
+                next(iter(doc["reads"].values()))["claimedBytes"] = 1000
+                for index, raw in enumerate((b'{"version":1,' + archive[1:], f.raw(doc)), 2):
+                    payload = json.loads(binding)["payload"]
+                    payload["archiveSha256"] = hashlib.sha256(raw).hexdigest()
+                    signed = f.sign(payload, fixture.outcome.audit.DOMAIN)
+                    (root / f"archive{index}").write_bytes(raw)
+                    (root / f"binding{index}").write_bytes(f.raw(signed))
         finally:
             seed.doCleanups()
         with psycopg.connect(DSN) as db:
@@ -88,6 +101,18 @@ def check(root, phase):
             db.execute("UPDATE quota_v2_revocation_requests SET applied_revision=applied_revision-1")
         test.assertEqual(stored(), [])
 
+        if rust:
+            subprocess.run(["openssl", "pkey", "-pubin", "-in", root / "public.pem",
+                            "-outform", "DER", "-out", root / "public.der"], check=True)
+            result = subprocess.run([
+                "cargo", "test", "--manifest-path", "backend/Cargo.toml", "--bin", "xmesh-api",
+                "quota_wal_transport::outcome_replay::register::postgres_first_delivery",
+                "--", "--ignored", "--exact",
+            ], check=True, text=True, stdout=subprocess.PIPE, env=dict(os.environ, OUTCOME_FIXTURE=str(root)))
+            print(result.stdout)
+            test.assertIn("test result: ok. 1 passed", result.stdout)
+            test.assertEqual(len(stored()), 1)
+
         barrier = threading.Barrier(6, timeout=15)
 
         def compete(i):
@@ -102,8 +127,12 @@ def check(root, phase):
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(compete, [0, 1] * 3))
         winners = [i for i, result in results if result and result["firstRecorded"]]
-        test.assertEqual(len(winners), 1)
-        winner = winners[0]
+        test.assertEqual(len(winners), 0 if rust else 1)
+        accepted = {i for i, result in results if result}
+        test.assertEqual(len(accepted), 1)
+        winner = accepted.pop()
+        if not rust:
+            test.assertEqual(winners, [winner])
         for i, result in results:
             test.assertEqual(result is not None, i == winner)
         rows = stored()

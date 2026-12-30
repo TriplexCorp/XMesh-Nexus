@@ -1,6 +1,7 @@
 //! Read-only replay of a previously authenticated outcome. The initial
 //! verifier owns roster and archive validation. A missing anchor is an error.
-//! This module cannot register a first delivery, alter quota or grant credit.
+//! The sibling first-delivery checks below are also disposable tests only.
+mod register;
 use super::sha256;
 use anyhow::{Result, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -38,8 +39,10 @@ fn authenticated(raw: &[u8], domain: &[u8], key: &VerifyingKey) -> Result<Value>
     let mut canonical = serde_json::to_vec(&envelope)?;
     canonical.push(b'\n');
     ensure!(canonical == raw, "noncanonical envelope");
+    ensure!(envelope.as_object().is_some_and(|obj| obj.len() == 3));
     ensure!(envelope["algorithm"] == "Ed25519", "wrong algorithm");
     let signature: String = serde_json::from_value(envelope["signature"].clone())?;
+    ensure!(super::lower_hex(&signature, 128));
     let signature = Signature::from_slice(&hex::decode(signature)?)?;
     let payload = &envelope["payload"];
     let mut message = domain.to_vec();
