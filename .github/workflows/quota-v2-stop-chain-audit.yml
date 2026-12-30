@@ -6,6 +6,8 @@ on:
       - 'scripts/quota_v2_outcome_audit.py'
       - 'scripts/quota_v2_outcome_ledger.sql'
       - 'scripts/quota_v2_outcome_ledger.py'
+      - 'backend/src/quota_wal_transport/outcome_replay.rs'
+      - 'backend/src/quota_wal_transport.rs'
       - 'scripts/test-quota-v2-outcome-ledger.py'
       - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
@@ -31,6 +33,8 @@ on:
       - 'scripts/quota_v2_outcome_audit.py'
       - 'scripts/quota_v2_outcome_ledger.sql'
       - 'scripts/quota_v2_outcome_ledger.py'
+      - 'backend/src/quota_wal_transport/outcome_replay.rs'
+      - 'backend/src/quota_wal_transport.rs'
       - 'scripts/test-quota-v2-outcome-ledger.py'
       - 'scripts/test-quota-v2-outcome-audit.py'
       - 'scripts/quota_v2_rollover_audit.py'
@@ -54,7 +58,7 @@ permissions:
 jobs:
   verify-nonfinal-chain:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17
@@ -143,6 +147,8 @@ jobs:
         run: |
           python3 -m py_compile scripts/quota_v2_external_wal_witness.py scripts/test-quota-v2-external-wal-witness.py
           python3 scripts/test-quota-v2-external-wal-witness.py
+      - name: Build the Nexus backend replay test
+        run: cargo test --manifest-path backend/Cargo.toml --bin xmesh-api --no-run
       - name: Race signed outcomes and recover after restarting disposable PostgreSQL
         env:
           PG_SERVICE: ${{ job.services.postgres.id }}
@@ -150,6 +156,15 @@ jobs:
           set -euo pipefail
           evidence="$(mktemp -d "$RUNNER_TEMP/outcome.XXXXXXXX")"
           python3 scripts/test-quota-v2-outcome-ledger.py prepare "$evidence"
+          export OUTCOME_FIXTURE="$evidence"
+          openssl pkey -pubin -in "$evidence/public.pem" -outform DER -out "$evidence/public.der"
+          check_rust_replay() {
+            cargo test --manifest-path backend/Cargo.toml --bin xmesh-api \
+              quota_wal_transport::outcome_replay::postgres_replay -- --ignored --exact \
+              | tee "$evidence/rust-test.log"
+            grep -F 'test result: ok. 1 passed' "$evidence/rust-test.log"
+          }
+          check_rust_replay
           docker restart "$PG_SERVICE"
           for attempt in {1..60}; do
             if docker exec "$PG_SERVICE" pg_isready -U quota_test -d quota_test; then
@@ -157,4 +172,5 @@ jobs:
             fi
             sleep 1
           done
+          check_rust_replay
           python3 scripts/test-quota-v2-outcome-ledger.py recover "$evidence"

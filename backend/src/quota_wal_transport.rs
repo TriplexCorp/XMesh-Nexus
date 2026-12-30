@@ -17,6 +17,8 @@ use sqlx::PgConnection;
 use std::io::{Read, Write};
 
 mod charge;
+#[cfg(test)]
+mod outcome_replay;
 mod public_tls;
 // No runtime route, SQL mutation or permission depends on the archival proof.
 #[cfg(test)]
