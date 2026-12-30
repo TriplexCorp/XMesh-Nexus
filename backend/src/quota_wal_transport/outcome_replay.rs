@@ -64,7 +64,10 @@ fn fingerprint(evidence: &Evidence) -> Result<String> {
 }
 
 fn validate(evidence: &Evidence, key: &VerifyingKey, scope: &Scope) -> Result<i64> {
-    ensure!((1..=65536).contains(&evidence.archive.len()), "archive size");
+    ensure!(
+        (1..=65_536).contains(&evidence.archive.len()),
+        "archive size"
+    );
     let binding = authenticated(&evidence.binding, BINDING, key)?;
     let observation = authenticated(&evidence.observation, OBSERVATION, key)?;
     let stop = authenticated(&evidence.stop, STOP, key)?;
