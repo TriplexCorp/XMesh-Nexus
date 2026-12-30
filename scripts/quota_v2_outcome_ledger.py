@@ -18,6 +18,7 @@ def record(dsn, raw_archive, raw_binding, raw_observation, raw_stop,
                           public_key, scope, roster)
     identity = tuple(scope[k] for k in ("userId", "epoch", "nodeId", "meterEpoch"))
     request = (scope["reservationId"], scope["revocationId"], scope["revision"])
+    total = report["observedRawBytesForAudit"]
     digest = report["outcomeReplaySha256"]
     with psycopg.connect(dsn) as db:
         db.execute("SET LOCAL synchronous_commit = on")
@@ -31,11 +32,11 @@ def record(dsn, raw_archive, raw_binding, raw_observation, raw_stop,
               AND q.applied_at IS NOT NULL AND r.node_confirmed IS TRUE
               AND q.observed_used_bytes=%s
             FOR UPDATE OF r, q
-        """, identity + request + (report["observedRawBytesForAudit"],)).fetchone()
+        """, identity + request + (total,)).fetchone()
         if lease is None:
             raise ValueError("no matching applied revocation")
         prior = db.execute("""
-            SELECT reservation_id::text, request_id::text, revision, replay_sha256
+            SELECT reservation_id::text, request_id::text, revision, observed_used_bytes, replay_sha256
             FROM public.quota_v2_outcome_anchors
             WHERE user_id=%s AND epoch=%s AND node_id=%s AND meter_epoch=%s
         """, identity).fetchone()
@@ -45,9 +46,9 @@ def record(dsn, raw_archive, raw_binding, raw_observation, raw_stop,
             db.execute("""
                 INSERT INTO public.quota_v2_outcome_anchors
                     (user_id, epoch, node_id, meter_epoch, reservation_id,
-                     request_id, revision, replay_sha256)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-            """, identity + request + (digest,))
-        elif prior != request + (digest,):
+                     request_id, revision, observed_used_bytes, replay_sha256)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, identity + request + (total, digest))
+        elif prior != request + (total, digest):
             raise ValueError("conflicting signed outcome replay")
     return dict(report, firstRecorded=prior is None)

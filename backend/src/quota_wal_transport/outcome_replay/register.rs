@@ -181,8 +181,9 @@ async fn insert(pool: &PgPool, scope: &Scope, total: i64, digest: &str) -> Resul
     ensure!(lease.is_some(), "unmatched revocation");
     let result = sqlx::query(
         "INSERT INTO public.quota_v2_outcome_anchors
-           (user_id, epoch, node_id, meter_epoch, reservation_id, request_id, revision, replay_sha256)
-         VALUES ($1,$2::text::uuid,$3,$4::text::uuid,$5::text::uuid,$6::text::uuid,$7,$8)
+           (user_id, epoch, node_id, meter_epoch, reservation_id, request_id,
+            revision, observed_used_bytes, replay_sha256)
+         VALUES ($1,$2::text::uuid,$3,$4::text::uuid,$5::text::uuid,$6::text::uuid,$7,$8,$9)
          ON CONFLICT (user_id, epoch, node_id, meter_epoch) DO NOTHING",
     )
     .bind(scope.user_id)
@@ -192,6 +193,7 @@ async fn insert(pool: &PgPool, scope: &Scope, total: i64, digest: &str) -> Resul
     .bind(&scope.reservation_id)
     .bind(&scope.revocation_id)
     .bind(scope.revision)
+    .bind(total)
     .bind(digest)
     .execute(&mut *tx)
     .await?;
@@ -199,11 +201,13 @@ async fn insert(pool: &PgPool, scope: &Scope, total: i64, digest: &str) -> Resul
     if !created {
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT replay_sha256 FROM public.quota_v2_outcome_anchors
-             WHERE request_id=$1::text::uuid AND reservation_id=$2::text::uuid AND revision=$3",
+             WHERE request_id=$1::text::uuid AND reservation_id=$2::text::uuid AND revision=$3
+               AND observed_used_bytes=$4",
         )
         .bind(&scope.revocation_id)
         .bind(&scope.reservation_id)
         .bind(scope.revision)
+        .bind(total)
         .fetch_optional(&mut *tx)
         .await?;
         ensure!(previous.as_deref() == Some(digest), "conflicting outcome");

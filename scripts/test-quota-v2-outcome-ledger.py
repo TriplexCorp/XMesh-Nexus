@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import unittest
+import uuid
 
 import psycopg
 
@@ -38,6 +39,77 @@ def stored():
 def started():
     with psycopg.connect(DSN) as db:
         return db.execute("SELECT pg_postmaster_start_time()::text").fetchone()[0]
+
+
+def check_lease_guard(test, scope, report):
+    """Use real A/B reservations in a rolled-back SQL probe as the table owner."""
+    identity = (scope["userId"], scope["epoch"], scope["nodeId"],
+                scope["meterEpoch"], scope["reservationId"])
+    peer = (scope["userId"], scope["epoch"], scope["nodeId"] + 1,
+            str(uuid.uuid4()), str(uuid.uuid4()))
+    request, other_request = scope["revocationId"], str(uuid.uuid4())
+    revision = scope["revision"]
+    total, digest = report["observedRawBytesForAudit"], report["outcomeReplaySha256"]
+    insert = """
+        INSERT INTO public.quota_v2_outcome_anchors
+            (user_id, epoch, node_id, meter_epoch, reservation_id, request_id,
+             revision, observed_used_bytes, replay_sha256)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """
+    valid = identity + (request, revision, total, digest)
+    with psycopg.connect(DSN) as db, db.transaction(force_rollback=True):
+        def refill():
+            return db.execute("""
+                SELECT ceiling_bytes FROM public.quota_v2_reserve(
+                    %s,%s,%s,%s,%s,1000,0,now()+interval '1 hour')
+            """, peer).fetchone()[0]
+
+        test.assertEqual(refill(), 500)
+        db.execute("UPDATE public.quota_v2_reservations SET node_confirmed=true WHERE node_id=%s",
+                   (peer[2],))
+        # Supply two genuine applied requests with identical totals and revisions.
+        with db.transaction(force_rollback=True):
+            db.execute("""
+                INSERT INTO public.quota_v2_revocation_requests
+                    (user_id, epoch, node_id, meter_epoch, reservation_id, request_id,
+                     applied_at, applied_revision, observed_used_bytes)
+                VALUES (%s,%s,%s,%s,%s,%s,now(),%s,%s)
+            """, peer + (other_request, revision, total))
+            for bad in (identity + (other_request, revision, total, digest),
+                        peer + (request, revision, total, digest),
+                        identity[:4] + (peer[4], request, revision, total, digest),
+                        identity + (request, revision + 1, total, digest),
+                        identity + (request, revision, total + 1, digest)):
+                with test.assertRaisesRegex(psycopg.errors.CheckViolation, "does not match applied"):
+                    with db.transaction():
+                        db.execute(insert, bad)
+
+        for change in (
+                "UPDATE public.quota_v2_reservations SET node_confirmed=false",
+                "UPDATE public.quota_v2_revocation_requests SET applied_at=NULL",
+                "UPDATE public.quota_v2_revocation_requests SET observed_used_bytes=NULL"):
+            with test.assertRaisesRegex(psycopg.errors.CheckViolation, "does not match applied"):
+                with db.transaction():
+                    db.execute(change)
+                    db.execute(insert, valid)
+        test.assertEqual(db.execute("SELECT count(*) FROM public.quota_v2_outcome_anchors").fetchone(), (0,))
+        db.execute(insert, valid)
+        # B remains online. The nonfinal 140-byte observation cannot reduce A's
+        # 200 acknowledged bytes or free any of its 300 pending bytes.
+        test.assertEqual(refill(), 500)
+        for ack in (240, 240, 200):
+            db.execute("SELECT public.quota_v2_ack(%s,%s,%s,%s,%s,%s)", identity + (ack,))
+            test.assertEqual(refill(), 500)
+            state = db.execute("""
+                SELECT a.settled_bytes, r.acknowledged_bytes, r.ceiling_bytes
+                FROM public.quota_v2_accounts a JOIN public.quota_v2_reservations r
+                  USING (user_id, epoch)
+                WHERE r.reservation_id=%s
+            """, (identity[4],)).fetchone()
+            test.assertEqual(state, (240, 240, 500))
+        test.assertEqual(db.execute("SELECT count(*) FROM public.quota_v2_terminal_settlements").fetchone(), (0,))
+    test.assertEqual(stored(), [])
+    print("PASS exact applied lease and raw total, no peer credit after late or repeated ACK")
 
 
 def check(root, phase):
@@ -89,6 +161,32 @@ def check(root, phase):
         return ledger.record(DSN, *pairs[i], *args, replay_only=retry)
 
     if phase == "prepare":
+        check_lease_guard(test, scope, ledger.audit.verify(*pairs[0], *args))
+        with test.assertRaisesRegex(ValueError, "missing outcome history"):
+            deliver(0, True)
+        # An INSERT that succeeds but fails at COMMIT is not a recorded outcome.
+        # The next delivery must still compete for the first durable record.
+        with psycopg.connect(DSN) as db:
+            db.execute("""
+                CREATE FUNCTION public.reject_outcome_commit() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'injected outcome commit failure';
+                END;
+                $$;
+                CREATE CONSTRAINT TRIGGER reject_outcome_commit
+                AFTER INSERT ON public.quota_v2_outcome_anchors
+                DEFERRABLE INITIALLY DEFERRED
+                FOR EACH ROW EXECUTE FUNCTION public.reject_outcome_commit()
+            """)
+        try:
+            with test.assertRaisesRegex(psycopg.errors.RaiseException, "injected outcome commit failure"):
+                deliver(0, False)
+        finally:
+            with psycopg.connect(DSN) as db:
+                db.execute("DROP TRIGGER reject_outcome_commit ON public.quota_v2_outcome_anchors")
+                db.execute("DROP FUNCTION public.reject_outcome_commit()")
+        test.assertEqual(stored(), [])
         with test.assertRaisesRegex(ValueError, "missing outcome history"):
             deliver(0, True)
         with test.assertRaises(ValueError):

@@ -126,7 +126,8 @@ async fn check_replay(
            AND a.meter_epoch=$4::text::uuid AND a.reservation_id=$5::text::uuid
            AND a.request_id=$6::text::uuid AND a.revision=$7
            AND q.applied_revision=a.revision AND q.applied_at IS NOT NULL
-           AND q.observed_used_bytes=$8 AND r.node_confirmed IS TRUE",
+           AND q.observed_used_bytes=$8 AND a.observed_used_bytes=$8
+           AND r.node_confirmed IS TRUE",
     )
     .bind(scope.user_id)
     .bind(&scope.epoch)
