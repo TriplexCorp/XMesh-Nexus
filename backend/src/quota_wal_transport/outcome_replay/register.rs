@@ -66,9 +66,7 @@ fn check_headers(binding: &Value, observation: &Value, stop: &Value, cp: &Value)
 
 fn reconcile(doc: &Value, cp: &Value, scope: &Scope, roster: &[String]) -> Result<()> {
     fields(doc, 5)?;
-    ensure!(
-        doc["version"] == 1 && doc["settlementEligible"] == false && doc["checkpoint"] == *cp
-    );
+    ensure!(doc["version"] == 1 && doc["settlementEligible"] == false && doc["checkpoint"] == *cp);
     let reads = doc["reads"].as_object().context("reads")?;
     let writes = doc["writes"].as_object().context("writes")?;
     let rows = cp["inboundMeters"].as_array().context("rows")?;
@@ -237,7 +235,11 @@ async fn postgres_first_delivery() -> Result<()> {
         .unwrap_err();
     assert_eq!(err.to_string(), "ambiguous archive");
     let invalid = super::read_pair(&root, 3)?;
-    assert!(register(&pool, &scope, &roster, &key, &invalid).await.is_err());
+    assert!(
+        register(&pool, &scope, &roster, &key, &invalid)
+            .await
+            .is_err()
+    );
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.quota_v2_outcome_anchors")
         .fetch_one(&pool)
         .await?;
