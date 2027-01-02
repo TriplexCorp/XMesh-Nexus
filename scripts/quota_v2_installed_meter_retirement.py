@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 
 from quota_v2_installed_genesis_lease import canonical, parallel
+from quota_v2_meter_journal import verify_batch
 from quota_v2_installed_namespace_candidate import PROOF, file_digest, reviewed_checkout
 from quota_v2_installed_native_live import ENV, require_live
 
@@ -169,20 +170,20 @@ def retire_pair(pair, users, panel, db, lab, initial):
         # Reconstruct every committed raw stream from its exact immutable
         # SQL batches, not just the latest digest or a claimed byte count.
         streams, cursors = {}, {}
-        for filename, first, last, journal in db.execute(
-                "SELECT c.filename,c.first_sequence,c.last_sequence,c.journal "
+        for filename, first, last, journal, digest, total in db.execute(
+                "SELECT c.filename,c.first_sequence,c.last_sequence,c.journal,c.last_digest,c.stream_bytes "
                 "FROM quota_v2_wal_charges c JOIN quota_v2_reservations r USING(reservation_id) "
                 "WHERE r.node_id=%s ORDER BY c.filename,c.first_sequence", (guest.node,)):
             assert first == cursors.get(filename, 0) + 1 and last >= first
             raw = bytes(journal)
-            assert raw.endswith(b"\n") and len(raw.splitlines()) == last - first + 1
+            verify_batch(raw, first, last, digest, total)
             streams[filename] = streams.get(filename, b"") + raw
             cursors[filename] = last
         assert len(streams) == seq
         before_signature = historical_snapshot(guest, original)
         assert before_signature[0] == record
         verify_ledger(before_signature[1], caps, streams, bytes(inventory),
-                      result, guest.node, runtime)
+                      result, guest.node, runtime, inventory_tail=witness["inventoryTailDigest"])
         stopped = json.loads(guest.exec("docker", "inspect", "--type", "container",
                                         "--format", "{{json .}}", container))
         state = stopped["State"]
@@ -222,6 +223,7 @@ def retire_pair(pair, users, panel, db, lab, initial):
     assert sql_snapshot(db) == before, "retired-meter recovery must not release or recreate authority"
     print("PASS: both exact original installed meter pidfds exited under durable complete "
           "signed-roster denial, unchanged committed WAL tails and SQL reserve; "
-          "independent raw SQL-to-disk reconstruction and pinned Nexus signature matched "
+          "independent SQL batch, full WAL chain and birth index checks passed. "
+          "Exact SQL-to-disk reconstruction and pinned Nexus signature matched "
           "each immutable private retirement record; enrolled Node possession signature verified "
           "before and after reboot; no terminal settlement, delivery or refund authority.", flush=True)
