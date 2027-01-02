@@ -154,6 +154,7 @@ def main():
         uid=user["id"]; key=str(uid)
         code, preflight, _=api("GET",f"/users/{uid}/quota-v2/revocation",cookie=cookie)
         check(code,200,"read authenticated v2 revocation preflight")
+        assert preflight["historicalNodes"]==[],preflight
         assert preflight["state"]=="inactive" and not preflight["canResetNow"],preflight
         code,_,_=api("GET",f"/users/{uid}/quota-v2/revocation")
         check(code,401,"reject unauthenticated revocation preflight")
@@ -659,6 +660,21 @@ def main():
         assert query("SELECT COUNT(*)::text FROM quota_v2_accounts WHERE user_id="+str(uid)+" AND NOT closed")=="0"
         print("PASS: drained epoch is closed with no automatic refund")
 
+        # No open account. Model outstanding grants on two offline nodes
+        # and restore the disposable fixture before the signed rollover.
+        old_scope=f" WHERE user_id={uid} AND epoch='{lease_a['epoch']}'"
+        extra=f"CASE node_id WHEN {a.id} THEN {3*MIB} WHEN {b.id} THEN {7*MIB} ELSE 0 END"
+        query("UPDATE quota_v2_reservations SET ceiling_bytes=ceiling_bytes+"+extra+old_scope)
+        code,prior,_=api("GET",f"/users/{uid}/quota-v2/revocation",cookie=cookie)
+        check(code,200,"group outstanding history without an active account")
+        assert prior["state"]=="awaiting_historical" and prior["nodes"]==[],prior
+        assert not prior["canResetNow"] and not prior["canRefundNow"],prior
+        assert prior["heldBytes"]==prior["historicalHeldBytes"]==10*MIB,prior
+        assert prior["historicalNodes"]==[
+            {"nodeId":b.id,"periodCount":1,"heldBytes":7*MIB},
+            {"nodeId":a.id,"periodCount":1,"heldBytes":3*MIB}],prior
+        query("UPDATE quota_v2_reservations SET ceiling_bytes=ceiling_bytes-"+extra+old_scope)
+
         time.sleep(0.03)
         # A Node continues using its durable absolute counter. New epoch
         # inherits meterEpoch but MUST get a new reservationId and start
@@ -716,6 +732,8 @@ def main():
         check(code,200,"show old-epoch offline debt even when new epoch has zero grant")
         assert historical["state"]=="awaiting_historical" and not historical["canResetNow"],historical
         assert historical["historicalHeldBytes"]==20*MIB and historical["heldBytes"]==20*MIB,historical
+        assert historical["historicalNodes"]==[
+            {"nodeId":a.id,"periodCount":1,"heldBytes":20*MIB}],historical
         # The Node's ordinary authenticated policy poll must also refuse
         # new signed capacity. Blocking only the UI reset is insufficient:
         # otherwise an existing zero-grant new epoch can mint another grant.
@@ -740,6 +758,7 @@ def main():
         code,clean,_=api("GET",f"/users/{uid}/quota-v2/revocation",cookie=cookie)
         check(code,200,"preflight recovers when old-epoch liability is fully charged")
         assert clean["historicalHeldBytes"]==0 and clean["canResetNow"],clean
+        assert clean["historicalNodes"]==[],clean
         print("PASS: closed historic reserve cannot mint capacity on later admin reset")
 
         # Reducing a tariff is allowed once there is no outstanding budget

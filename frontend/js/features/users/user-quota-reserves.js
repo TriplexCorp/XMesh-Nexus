@@ -3,11 +3,26 @@
 window.XMeshQuotaReserves=(()=>{
   const requests=new WeakMap();
   const amount=n=>Number.isSafeInteger(n)&&n>=0;
+  function consistentHistory(data){
+    // During a rolling upgrade the old API only exposes the aggregate.
+    if(data.historicalNodes===undefined)return true;
+    if(!Array.isArray(data.historicalNodes))return false;
+    const seen=new Set();
+    let total=0;
+    for(const node of data.historicalNodes){
+      if(!node||!amount(node.nodeId)||!node.nodeId||seen.has(node.nodeId)||
+        !amount(node.periodCount)||!node.periodCount||!amount(node.heldBytes)||
+        node.heldBytes<node.periodCount)return false;
+      seen.add(node.nodeId);
+      total+=node.heldBytes;
+    }
+    return total===data.historicalHeldBytes;
+  }
   function consistent(data,id){
     if(data?.protocol!=='v2'||data.userId!==id||!Array.isArray(data.nodes)||
       !amount(data.heldBytes)||!amount(data.historicalHeldBytes)||
       data.canRefundNow!==false||data.expirationRefundsBudget!==false||
-      data.finalMeterVerified!==false||typeof data.canResetNow!=='boolean')return false;
+      data.finalMeterVerified!==false||typeof data.canResetNow!=='boolean'||!consistentHistory(data))return false;
     let total=data.historicalHeldBytes;
     for(const node of data.nodes){
       if(!node||!amount(node.nodeId)||!node.nodeId||!amount(node.heldBytes)||
@@ -56,13 +71,16 @@ window.XMeshQuotaReserves=(()=>{
     row.append(element('span','',label),bytes(n));
     return row;
   }
-  function lease(node,names){
-    const row=element('li','qr-lease');
+  function identity(node,names){
     const info=element('div','qr-info');
     const name=element('b','qr-name',names.get(node.nodeId)||'#'+node.nodeId);
     name.translate=false;
     info.append(name);
     if(names.has(node.nodeId))info.append(element('small','','#'+node.nodeId));
+    return info;
+  }
+  function lease(node,names){
+    const row=element('li','qr-lease');
     const status=element('div','qr-status');
     const state=node.conservativeBurned?'Резерв списан полностью':
       node.awaitingFinalMeter?'Ожидается итоговый счётчик':
@@ -73,8 +91,30 @@ window.XMeshQuotaReserves=(()=>{
     status.append(element('span','',state));
     if(node.expired&&node.heldBytes)status.append(element('span','qr-alert','Срок резерва истёк'));
     if(node.stopProofBelowSettledUsage)status.append(element('span','qr-alert','Расход при остановке не подтверждён полностью'));
-    row.append(info,status,bytes(node.heldBytes));
+    row.append(identity(node,names),status,bytes(node.heldBytes));
     return row;
+  }
+  function historyRow(node,names,total){
+    const row=element('li','qr-lease qr-history-row');
+    const periods=element('div','qr-periods');
+    periods.append(element('span','','Периодов с резервом'),element('b','',node.periodCount));
+    const share=element('div','qr-share');
+    share.setAttribute('aria-hidden','true');
+    const fill=element('div','');
+    fill.style.width=(100*node.heldBytes/total)+'%';
+    share.append(fill);
+    row.append(identity(node,names),periods,share,bytes(node.heldBytes));
+    return row;
+  }
+  function group(kind,label,rows,open){
+    const details=element('details','qr-details qr-'+kind);
+    const toggle=element('summary','');
+    toggle.append(element('span','',label),element('small','',rows.length));
+    const list=element('ul','qr-list');
+    for(const row of rows)list.append(row);
+    details.append(toggle,list);
+    details.open=open;
+    return details;
   }
   function render(root,data,names,expanded){
     root.dataset.state=data.state;
@@ -97,25 +137,25 @@ window.XMeshQuotaReserves=(()=>{
     const fill=element('div','');
     fill.style.width=(100*current/data.heldBytes)+'%';
     bar.append(fill);
-    const note=element('p','qr-note',data.historicalHeldBytes?
-      'Сброс требует сверки расхода за прошлые периоды. В списке показаны только текущие резервы.':
-      'После истечения срока или остановки ноды резерв сохраняется до сверки расхода.');
-    root.replaceChildren(heading,summary,bar,note);
+    const history=data.historicalNodes;
+    let message='После истечения срока или остановки ноды резерв сохраняется до сверки расхода.';
+    if(data.historicalHeldBytes)message=history?
+      'Перед сбросом сверьте расход за прошлые периоды на указанных нодах.':
+      'Сброс требует сверки расхода за прошлые периоды. В списке показаны только текущие резервы.';
+    root.replaceChildren(heading,summary,bar,element('p','qr-note',message));
     const held=data.nodes.filter(n=>n.heldBytes>0).sort((a,b)=>b.heldBytes-a.heldBytes);
-    if(!held.length)return;
-    const details=element('details','qr-details');
-    const toggle=element('summary','');
-    toggle.append(element('span','','Резервы по нодам'),element('small','',held.length));
-    const list=element('ul','qr-list');
-    for(const node of held)list.append(lease(node,names));
-    details.append(toggle,list);
-    details.open=expanded;
-    root.append(details);
+    if(held.length)root.append(group('active',history?.length?'Текущие резервы по нодам':'Резервы по нодам',
+      held.map(node=>lease(node,names)),expanded.active));
+    if(history?.length)root.append(group('history','Резервы прошлых периодов',
+      history.map(node=>historyRow(node,names,data.historicalHeldBytes)),expanded.history??!held.length));
   }
   async function load(root,id,request,names){
     const previous=requests.get(root);
     previous?.controller.abort();
-    const expanded=root.querySelector('details')?.open??previous?.expanded??false;
+    const expanded=previous?.expanded??{
+      active:root.querySelector('.qr-active')?.open??false,
+      history:root.querySelector('.qr-history')?.open
+    };
     const controller=new AbortController();
     const ticket={controller,expanded};
     requests.set(root,ticket);
