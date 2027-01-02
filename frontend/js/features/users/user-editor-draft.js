@@ -14,6 +14,9 @@
       const active=pane.dataset.userEditorPane===key;
       pane.dataset.active=String(active);pane.inert=!active;pane.setAttribute('aria-hidden',String(!active));
     }
+    if(key==='traffic'&&sessionUser&&!viewerMode()){
+      window.XMeshQuotaReserves?.show(canvas,backendRequest,DB.nodes);
+    }
     const body=canvas.querySelector('.user-canvas-grid');
     if(body)body.scrollTop=0;
     window.XMeshSelects?.refresh(canvas.querySelector('[data-user-editor-pane][data-active="true"]'));
