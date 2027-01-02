@@ -16,6 +16,8 @@ window.XMeshI18n=(()=>{
   try{language=localStorage.getItem(key)==='en'?'en':'ru'}catch(_){}
   const dict=new Map(Object.entries({
     "Резервы трафика": "Traffic reservations",
+    "Проверить резервы": "Check reservations",
+    "Сброс заблокирован. Проверить резервы трафика": "Reset blocked. Check traffic reservations",
     "Резервов нет. Сброс доступен.": "No traffic is reserved. Reset is available.",
     "У пользователя нет активной квоты V2.": "This user has no active V2 quota.",
     "Сброс заблокирован": "Reset blocked",

@@ -1,5 +1,5 @@
 'use strict';
-// Advisory, read-only snapshot. Keep the editor draft and reset controls independent.
+// Advisory only. A reservation review never submits or resets the user draft.
 window.XMeshQuotaReserves=(()=>{
   const requests=new WeakMap();
   const amount=n=>Number.isSafeInteger(n)&&n>=0;
@@ -149,6 +149,40 @@ window.XMeshQuotaReserves=(()=>{
     if(history?.length)root.append(group('history','Резервы прошлых периодов',
       history.map(node=>historyRow(node,names,data.historicalHeldBytes)),expanded.history??!held.length));
   }
+  function syncResetAction(root,data){
+    const canvas=root.closest('.user-canvas');
+    const reset=canvas?.querySelector('.user-usage-line [data-a="rst"]');
+    if(!reset||Number(reset.dataset.u)!==data.userId||reset.disabled)return;
+    let review=canvas.querySelector('[data-review-reserves]');
+    if(!data.heldBytes){
+      if(review){
+        review.remove();
+        reset.hidden=false;
+      }
+      return;
+    }
+    if(review)return;
+    // Keep the original confirmation button intact. A failed refresh must
+    // not turn a previous hold into an apparent all-clear.
+    review=element('button','user-action-text qr-review');
+    review.type='button';
+    review.dataset.reviewReserves='';
+    review.setAttribute('aria-controls','user-panel-traffic');
+    review.title='Сброс заблокирован. Проверить резервы трафика';
+    review.innerHTML=ic('lock');
+    review.append(element('span','','Проверить резервы'));
+    review.addEventListener('click',()=>{
+      if(!sessionUser||viewerMode())return;
+      // Switching tabs refreshes the snapshot. Never carry a review click
+      // over to the reset confirmation, even when the last hold has cleared.
+      for(const group of root.querySelectorAll('details'))group.open=true;
+      window.XMeshUserTabs.select(canvas,'traffic');
+      root.focus({preventScroll:true});
+      root.scrollIntoView({block:'start',inline:'nearest'});
+    });
+    reset.hidden=true;
+    reset.after(review);
+  }
   async function load(root,id,request,names){
     const previous=requests.get(root);
     previous?.controller.abort();
@@ -167,6 +201,7 @@ window.XMeshQuotaReserves=(()=>{
       if(!root.isConnected||requests.get(root)!==ticket)return;
       if(!consistent(data,id))throw Error('Invalid quota snapshot');
       render(root,data,names,expanded);
+      syncResetAction(root,data);
     }catch(error){
       if(!root.isConnected||requests.get(root)!==ticket)return;
       root.dataset.state='error';
@@ -186,6 +221,7 @@ window.XMeshQuotaReserves=(()=>{
     if(!root){
       root=element('section','quota-reserves');
       root.dataset.userReserves=String(id);
+      root.tabIndex=-1;
       root.setAttribute('role','status');
       root.setAttribute('aria-live','polite');
       editor.before(root);

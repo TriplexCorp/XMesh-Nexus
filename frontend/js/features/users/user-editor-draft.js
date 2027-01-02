@@ -8,7 +8,10 @@
     for(const tab of canvas.querySelectorAll('[data-user-editor-tab]')){
       const active=tab.dataset.userEditorTab===key;
       tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;
-      if(active&&focus)tab.focus();
+      if(active){
+        if(focus)tab.focus({preventScroll:true});
+        tab.scrollIntoView({block:'nearest',inline:'nearest'});
+      }
     }
     for(const pane of canvas.querySelectorAll('[data-user-editor-pane]')){
       const active=pane.dataset.userEditorPane===key;

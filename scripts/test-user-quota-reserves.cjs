@@ -31,6 +31,9 @@ module.exports=async function checkReserves(page,user,node,screenshot){
   await page.route(path,route);
   try{
     await page.locator('tr[data-id="'+user.id+'"]').click();
+    const reset=page.locator('#dlg .user-usage-line [data-a="rst"]');
+    const review=page.locator('#dlg [data-review-reserves]');
+    assert(await reset.isVisible());
     assert.equal(methods.length,0);
     await page.locator('[data-user-editor-tab=traffic]').click();
     const card=page.locator('#dlg [data-user-reserves]');
@@ -52,6 +55,9 @@ module.exports=async function checkReserves(page,user,node,screenshot){
         XMeshI18n.setLanguage(language);
       },[lang,theme]);
       await card.scrollIntoViewIfNeeded();
+      assert(await reset.isHidden());
+      assert.equal(await review.innerText(),lang==='ru'?'Проверить резервы':'Check reservations');
+      assert.match(await review.getAttribute('title'),lang==='ru'?/Сброс заблокирован/:/Reset blocked/);
       const text=await card.innerText();
       assert.match(text,lang==='ru'?/Сброс заблокирован/:/Reset blocked/);
       assert.match(text,lang==='ru'?/Срок резерва истёк/:/Reservation expired/);
@@ -63,6 +69,23 @@ module.exports=async function checkReserves(page,user,node,screenshot){
     }
     const input=page.locator('[data-node-quota-row="'+node.id+'"] [data-node-quota-limit]');
     await input.fill('17');
+    await card.locator('.qr-active summary').click();
+    await card.locator('.qr-history summary').click();
+    await page.locator('[data-user-editor-tab=ov]').click();
+    assert(await card.isHidden());
+    await review.press('Enter');
+    await card.locator('.qr-history[open] summary').waitFor();
+    assert.equal(await card.locator('details[open]').count(),2);
+    assert(await card.evaluate(el=>el===document.activeElement));
+    const selected=page.locator('#dlg [data-user-editor-tab=traffic][aria-selected=true]');
+    assert(await selected.evaluate(el=>{
+      const tab=el.getBoundingClientRect(),strip=el.parentElement.getBoundingClientRect();
+      return tab.left>=strip.left-1&&tab.right<=strip.right+1;
+    }));
+    assert.equal(await page.locator('#dlg [data-cf]').count(),0);
+    assert.equal(await input.inputValue(),'17');
+    await previousRows.last().scrollIntoViewIfNeeded();
+    await screenshot(page,'quota-history-mobile-en');
     response={...active,historicalNodes:[{...history[0],periodCount:2},{...history[1]}]};
     await refresh.click();
     await previousRows.first().locator('.qr-periods b').filter({hasText:/^2$/}).waitFor();
@@ -71,6 +94,8 @@ module.exports=async function checkReserves(page,user,node,screenshot){
     await refresh.click();
     await card.getByText(/Could not verify reservations/).waitFor();
     assert.equal(await card.locator('strong').count(),0);
+    assert(await reset.isHidden());
+    assert(await review.isVisible());
     response={...base,state:'awaiting_historical',heldBytes:10,historicalHeldBytes:10};
     await refresh.click();
     await card.locator('.qr-past [data-bytes="10"]').waitFor();
@@ -97,10 +122,13 @@ module.exports=async function checkReserves(page,user,node,screenshot){
     await refresh.click();
     await card.getByText(/Could not verify reservations/).waitFor();
     response={...base,epoch:'test-epoch',state:'drained',canResetNow:true};
-    await refresh.click();
+    await review.click();
     await card.getByText(/Reset is available/).waitFor();
+    assert.equal(await page.locator('#dlg [data-cf]').count(),0);
+    assert(await reset.isVisible());
+    assert.equal(await review.count(),0);
     assert.equal(await input.inputValue(),'17');
-    assert.deepEqual(methods,Array(7+invalid.length).fill('GET'));
+    assert.deepEqual(methods,Array(8+invalid.length).fill('GET'));
   }finally{
     await page.unroute(path,route);
     await page.evaluate(([lang,theme])=>{

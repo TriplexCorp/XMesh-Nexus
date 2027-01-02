@@ -97,3 +97,9 @@
   #dlg.user-modal .quota-reserves .qr-periods{grid-column:1/-1}
   #dlg.user-modal .quota-reserves .qr-share{grid-column:1/-1;margin-block:.1rem}
 }
+#dlg.user-modal .user-usage-line [data-a="rst"][hidden]{display:none}
+#dlg.user-modal .user-usage-line .qr-review{
+  color:var(--wr);background:color-mix(in srgb,var(--wr) 9%,transparent);
+  padding-inline:.55rem;gap:.35rem;
+}
+#dlg.user-modal .user-usage-line .qr-review:hover{background:color-mix(in srgb,var(--wr) 16%,transparent)}
