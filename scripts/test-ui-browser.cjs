@@ -2040,6 +2040,7 @@ async function main() {
       await page.locator('[data-user-editor-tab=dev]').press('Home');
       assert.equal(await first.inputValue(),'User tab draft','Tab switches must preserve the original form DOM');
       await page.locator('[data-user-editor-tab=traffic]').click();
+      await page.locator('[data-user-reserves][data-state="inactive"]').waitFor({state:'visible'});
       const quotaEditor=page.locator('[data-user-node-quotas]');
       const quotaRow=quotaEditor.locator('[data-node-quota-row="'+node.id+'"]');
       await quotaRow.waitFor({state:'visible'});
@@ -2075,6 +2076,12 @@ async function main() {
       await api('PATCH',`/collections/users/${otherUser.id}`,{desc:'',hwid:2,squads:[squad.id],nodeTrafficLimits:{}});
     });
 
+    await checked('User Details: traffic reserves are localized and read-only',async()=>{
+      await page.setViewportSize({width:1440,height:900});
+      await navigate('users');
+      await require('./test-user-quota-reserves.cjs')(page,otherUser,node,screenshot);
+    });
+
     await checked('User Details: viewer can navigate every read-only tab',async()=>{
       await page.setViewportSize({width:1440,height:900});await navigate('users');
       await page.evaluate(()=>{sessionUser.role='viewer';document.documentElement.dataset.accessRole='viewer'});
@@ -2088,6 +2095,7 @@ async function main() {
         assert(!(await page.locator('.user-save-button').isVisible()));
         assert(await page.locator(`[data-hw="${user.id}"]`).isDisabled());
         assert.equal(await page.locator('.user-id-value').count(),0,'Viewer credentials must remain masked');
+        assert.equal(await page.locator('[data-user-reserves]').count(),0,'Viewer cannot inspect reservations');
       }finally{await page.keyboard.press('Escape');await page.evaluate(()=>{sessionUser.role='owner';document.documentElement.dataset.accessRole='owner'})}
     });
 
