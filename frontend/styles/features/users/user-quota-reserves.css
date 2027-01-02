@@ -71,3 +71,29 @@
   #dlg.user-modal .quota-reserves .qr-lease{grid-template-columns:minmax(0,1fr) auto;gap:.2rem .45rem}
   #dlg.user-modal .quota-reserves .qr-status{grid-column:1/-1;grid-row:2}
 }
+#dlg.user-modal .quota-reserves .qr-details summary small{
+  display:inline-block;min-width:1.55em;padding:0 .4em;text-align:center;border-radius:999px;
+  color:var(--qr-current);background:color-mix(in srgb,var(--qr-current) 11%,transparent);
+  font-variant-numeric:tabular-nums;
+}
+#dlg.user-modal .quota-reserves .qr-history summary small{
+  color:var(--qr-past);background:color-mix(in srgb,var(--qr-past) 11%,transparent);
+}
+#dlg.user-modal .quota-reserves .qr-history-row{
+  grid-template-columns:minmax(0,1fr) minmax(0,.7fr) minmax(3rem,.45fr) minmax(6rem,auto);
+}
+#dlg.user-modal .quota-reserves .qr-history-row .qr-amount{justify-self:end}
+#dlg.user-modal .quota-reserves .qr-periods{
+  display:flex;align-items:baseline;gap:.45rem;font-size:var(--nx-text-xs,.76rem);
+}
+#dlg.user-modal .quota-reserves .qr-periods b{color:var(--tx);font-variant-numeric:tabular-nums}
+#dlg.user-modal .quota-reserves .qr-share{
+  height:.28rem;overflow:hidden;border-radius:999px;background:color-mix(in srgb,var(--qr-past) 14%,transparent);
+}
+#dlg.user-modal .quota-reserves .qr-share>div{height:100%;min-width:2px;background:var(--qr-past);border-radius:inherit}
+@container (max-width:38rem){
+  #dlg.user-modal .quota-reserves .qr-history-row{grid-template-columns:minmax(0,1fr) auto;gap:.22rem .45rem}
+  #dlg.user-modal .quota-reserves .qr-history-row .qr-amount{grid-column:2;grid-row:1}
+  #dlg.user-modal .quota-reserves .qr-periods{grid-column:1/-1}
+  #dlg.user-modal .quota-reserves .qr-share{grid-column:1/-1;margin-block:.1rem}
+}

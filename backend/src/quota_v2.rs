@@ -496,44 +496,45 @@ pub async fn fleet_protocol_readiness(
 // Historical holds stay charged even when the newest account is already
 // open/empty. This query is advisory; issuance and reset repeat it under the
 // account serializer instead of trusting an earlier operator preview.
-async fn historical_held_bytes(
-    pool: &PgPool,
+async fn historical_holds(
+    conn: &mut sqlx::PgConnection,
     user_id: i64,
     exclude_epoch: Option<&str>,
-) -> Result<i64, ApiError> {
-    let held: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(GREATEST(ceiling_bytes::NUMERIC-
-                  GREATEST(acknowledged_bytes,conservative_burn_floor_bytes),0)),0)::BIGINT
+) -> Result<(i64, Vec<Value>), ApiError> {
+    // One account period can have several meter generations on the same
+    // node. Count that period once, but include every outstanding byte.
+    let rows = sqlx::query(
+        "SELECT node_id,COUNT(DISTINCT epoch) AS periods,
+                SUM(ceiling_bytes::NUMERIC-
+                    GREATEST(acknowledged_bytes,conservative_burn_floor_bytes))::BIGINT AS held
          FROM quota_v2_reservations
-         WHERE user_id=$1 AND ($2::uuid IS NULL OR epoch<>$2::uuid)",
+         WHERE user_id=$1 AND ($2::uuid IS NULL OR epoch<>$2::uuid)
+           AND ceiling_bytes>GREATEST(acknowledged_bytes,conservative_burn_floor_bytes)
+         GROUP BY node_id ORDER BY held DESC,node_id",
     )
     .bind(user_id)
     .bind(exclude_epoch)
-    .fetch_one(pool)
+    .fetch_all(conn)
     .await?;
-    Ok(held)
-}
-
-async fn inactive_revocation_preflight(
-    pool: &PgPool,
-    user_id: i64,
-) -> Result<Json<Value>, ApiError> {
-    let historical_held = historical_held_bytes(pool, user_id, None).await?;
-    Ok(Json(json!({
-        "userId":user_id,"protocol":"v2",
-        "state":if historical_held>0 {"awaiting_historical"} else {"inactive"},
-        "canResetNow":false,"heldBytes":historical_held,
-        "historicalHeldBytes":historical_held,"nodes":[],
-        "canRefundNow":false,"finalMeterVerified":false,
-        "expirationRefundsBudget":false
-    })))
+    let mut total = 0_i64;
+    let mut nodes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let held: i64 = row.try_get("held")?;
+        total = total.checked_add(held).ok_or_else(conflict)?;
+        nodes.push(json!({
+            "nodeId":row.try_get::<i64,_>("node_id")?,
+            "periodCount":row.try_get::<i64,_>("periods")?,
+            "heldBytes":held,
+        }));
+    }
+    Ok((total, nodes))
 }
 
 /// Read-only operator preflight for coordinated revocation/reset.
 /// Expiration never refunds an offline grant: the outstanding amount remains
 /// held until authenticated node-side spending or a future revocation proof.
 async fn revocation_status_leases(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     user_id: i64,
     epoch: &str,
 ) -> Result<Vec<sqlx::postgres::PgRow>, ApiError> {
@@ -559,7 +560,7 @@ async fn revocation_status_leases(
     )
     .bind(user_id)
     .bind(epoch)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
     .map_err(ApiError::from)
 }
@@ -573,11 +574,17 @@ pub async fn revocation_status(
     if user_id <= 0 {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid user ID."));
     }
+    // A concurrent rollover must not make a lease appear twice or disappear
+    // between reading the active account and grouping its historical holds.
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM panel_records WHERE collection='users' AND id=$1)",
     )
     .bind(user_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await?;
     if !exists {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "User not found."));
@@ -587,16 +594,27 @@ pub async fn revocation_status(
          FROM quota_v2_accounts WHERE user_id=$1 AND NOT closed",
     )
     .bind(user_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(active) = active else {
-        return inactive_revocation_preflight(&state.pool, user_id).await;
+        let (held, history) = historical_holds(&mut tx, user_id, None).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({
+            "userId":user_id,"protocol":"v2",
+            "state":if held>0 {"awaiting_historical"} else {"inactive"},
+            "canResetNow":false,"heldBytes":held,
+            "historicalHeldBytes":held,"historicalNodes":history,"nodes":[],
+            "canRefundNow":false,"finalMeterVerified":false,
+            "expirationRefundsBudget":false
+        })));
     };
     let epoch: String = active.try_get("epoch")?;
     let limit: i64 = active.try_get("limit_bytes")?;
     let settled: i64 = active.try_get("settled_bytes")?;
     let observed_floor: i64 = active.try_get("observed_floor_bytes")?;
-    let leases = revocation_status_leases(&state.pool, user_id, &epoch).await?;
+    let leases = revocation_status_leases(&mut tx, user_id, &epoch).await?;
+    let (historical_held, history) = historical_holds(&mut tx, user_id, Some(&epoch)).await?;
+    tx.commit().await?;
     let mut held: i64 = 0;
     let mut nodes = Vec::with_capacity(leases.len());
     for lease in leases {
@@ -637,16 +655,13 @@ pub async fn revocation_status(
             "refundedBytes":0,
         }));
     }
-    // The visible current-epoch node list is not the whole liability: old
-    // closed epochs are also immutable signed obligations until fully charged.
-    let historical_held = historical_held_bytes(&state.pool, user_id, Some(&epoch)).await?;
     let total_held = held.checked_add(historical_held).ok_or_else(conflict)?;
     Ok(Json(json!({
         "userId":user_id,"protocol":"v2",
         "state":if historical_held>0 {"awaiting_historical"} else if held == 0 {"drained"} else {"awaiting_nodes"},
         "epoch":epoch,"limitBytes":limit,"settledBytes":settled,
         "observedFloorBytes":observed_floor,
-        "heldBytes":total_held,"historicalHeldBytes":historical_held,
+        "heldBytes":total_held,"historicalHeldBytes":historical_held,"historicalNodes":history,
         "canResetNow":total_held == 0,
         "canRefundNow":false,"finalMeterVerified":false,
         "nodes":nodes,"expirationRefundsBudget":false
