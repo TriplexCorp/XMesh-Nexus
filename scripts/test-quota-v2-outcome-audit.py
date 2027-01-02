@@ -14,6 +14,9 @@ spec = importlib.util.spec_from_file_location(
     "stop_fixture", Path(__file__).with_name("test-quota-v2-stop-chain-audit.py"))
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
+sys.path.insert(0, str(fixture.NODE / "tests"))
+import journal_integrity as producer
+import quota_v2_meter_wal_fixture as wal_fixture
 
 # Keep the new Node signer separate from the older pinned stop-chain fixture.
 ISSUE = """
@@ -61,6 +64,71 @@ class OutcomeAuditTests(unittest.TestCase):
                     raw_stop=self.stop, public_key=self.f.pub, scope=fixture.SCOPE,
                     roster=fixture.EXPECTED_INBOUND_ROSTER)
         return audit.verify(**dict(args, **changes))
+
+    def journal(self):
+        # Only the test producer imports Node. Ask its real mount verifier for
+        # the reference digest, including an unrelated user's stream.
+        cp = self.doc["checkpoint"]
+        folder = self.f.root / "journal"
+        folder.mkdir(mode=0o700)
+        wal_fixture.write_test_meter_intents(cp, folder)
+        other = dict(cp, inboundMeters=[dict(email="xmesh-u102--vless-main",
+                                            uplinkBytes=9, downlinkBytes=0)])
+        wal_fixture.write_test_meter_intents(other, folder)
+        stem = hashlib.sha256(b"xmesh-u101").hexdigest()
+        fence = dict({k: cp[k] for k in producer.FIELDS}, schemaVersion=1)
+        observed = {k: cp[k] for k in producer.CHECKPOINT}
+        for kind, body in (("fence", fence), ("observed", observed)):
+            path = folder / f"{kind}-{stem}.json"
+            path.write_bytes(producer._canonical_go(body))
+            path.chmod(0o600)
+        docker = {"Mounts": [dict(Type="bind", Source=str(folder),
+                                  Destination=producer.JOURNAL_DEST, RW=True)]}
+        digest = producer.verify_poststop_journal(cp, folder, docker)
+        payload = dict(self.f.stop["payload"], xrayJournalSha256=digest)
+        stop = self.f.raw(self.f.sign(payload, fixture.node_stop.DOMAIN))
+        inventory = (folder / "xmesh-meter-inventory-v1.jsonl").read_bytes()
+        return dict(raw_archive=self.archive, raw_binding=self.binding, raw_observation=self.obs,
+                    raw_stop=stop, public_key=self.f.pub, scope=fixture.SCOPE,
+                    roster=fixture.EXPECTED_INBOUND_ROSTER, trusted_runtime="d"*64,
+                    trusted_inventory_sha256=hashlib.sha256(inventory).hexdigest(),
+                    inventory=inventory, streams={p.name: p.read_bytes() for p in folder.glob("meter-*.jsonl")})
+
+    def test_signed_stop_matches_independent_wal_copy(self):
+        args = self.journal()
+        result = audit.verify_with_journal(**args)
+        self.assertTrue(result["committedWalMatchesSignedStop"])
+        self.assertEqual(result["reconstructedXrayJournalSha256"], result["nodeAttestedXrayJournalSha256"])
+        self.assertEqual(result["uncertainWriteBytesForAudit"], 8)
+        for key in ("xrayJournalIndependentlyVerified", "finalMeterVerified",
+                    "settlementEligible", "applicationDeliveryVerified"):
+            self.assertIs(result[key], False)
+        self.assertEqual(result["refundableBytes"], 0)
+
+        # The original synthetic stop also has a good signature but binds a different journal.
+        with self.assertRaisesRegex(ValueError, "reconstructed journal"):
+            audit.verify_with_journal(**dict(args, raw_stop=self.stop))
+        for change in (dict(trusted_runtime="e"*64), dict(trusted_inventory_sha256="0"*64),
+                       dict(inventory=args["inventory"] + b"\n")):
+            with self.assertRaisesRegex(ValueError, "untrusted runtime"):
+                audit.verify_with_journal(**dict(args, **change))
+        for name in args["streams"]:
+            reduced = args["streams"].copy()
+            del reduced[name]
+            with self.assertRaisesRegex(ValueError, "missing meter"):
+                audit.verify_with_journal(**dict(args, streams=reduced))
+
+    def test_well_formed_wal_with_different_counter_is_refused(self):
+        args = self.journal()
+        birth = json.loads(args["inventory"].splitlines()[0])
+        name = birth["filename"]
+        step = json.loads(args["streams"][name])
+        extra = dict(step, sequence=2, previousBytes=step["nextBytes"],
+                     nextBytes=step["nextBytes"] + 1, previousDigest=step["digest"], digest="")
+        extra["digest"] = hashlib.sha256(producer._canonical_go(extra)).hexdigest()
+        args["streams"][name] += producer._canonical_go(extra)
+        with self.assertRaisesRegex(ValueError, "signed inbound meters"):
+            audit.verify_with_journal(**args)
 
     def test_detached_binding_and_exact_replay(self):
         result = self.verify()

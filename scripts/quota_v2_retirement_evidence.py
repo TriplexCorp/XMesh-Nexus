@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from quota_v2_installed_genesis_lease import canonical, independent_signature
+from quota_v2_meter_journal import go_json, scoped_digest, verify_streams
 
 RECORD_DIR = "/var/lib/xmesh-ci-first-meter-retirement"
 LEDGER_DIR = "/var/lib/xmesh-first-meter/runtime/ledger"
@@ -140,31 +141,11 @@ def verify_record(raw, result, expected, earliest, latest):
     return payload
 
 
-def go_json(doc):
-    # All fields used here are canonical ASCII identifiers and integers.
-    return json.dumps(doc, ensure_ascii=False, separators=(",", ":"),
-                      allow_nan=False).encode() + b"\n"
-
-
-def verify_ledger(ledger, caps, streams, inventory, result, node, runtime):
+def verify_ledger(ledger, caps, streams, inventory, result, node, runtime, *, inventory_tail=None):
     """Check exact committed SQL bytes and independently rebuild every deny."""
-    births = {}
-    for raw in inventory.splitlines(keepends=True):
-        birth = strict(raw)
-        assert go_json(birth) == raw
-        assert birth["filename"] not in births
-        births[birth["filename"]] = raw
-    assert set(births) == set(streams) and len(streams) == 2
+    births, tails = verify_streams(inventory, streams, runtime, inventory_tail=inventory_tail)
+    assert len(streams) == 2
     expected = {LOCK: b"", INVENTORY: inventory, **streams}
-    tails = {}
-    for name, raw in streams.items():
-        assert re.fullmatch(r"meter-[0-9a-f]{64}\.jsonl", name)
-        head = strict(raw.splitlines()[-1])
-        scope = (head["email"], head["direction"])
-        assert head["runtimeId"] == runtime and scope not in tails
-        assert head["direction"] in ("uplink", "downlink")
-        assert type(head["nextBytes"]) is int and head["nextBytes"] > 0
-        tails[scope] = head["nextBytes"]
 
     covered = set()
     denials = {}
@@ -198,11 +179,7 @@ def verify_ledger(ledger, caps, streams, inventory, result, node, runtime):
         stem = sha(f"xmesh-u{uid}".encode("ascii"))
         expected[f"fence-{stem}.json"] = fence
         expected[f"observed-{stem}.json"] = checkpoint
-        own = [name for name, raw in sorted(births.items()) if strict(raw)["email"] in aliases]
-        meter = (b"".join(name.encode("ascii") + b":" + sha(streams[name]).encode("ascii") + b"\n"
-                          for name in own)
-                 + b"|fsynced-meter-inventory-v1|" + b"".join(births[name] for name in own))
-        denials[str(uid)] = sha(fence + checkpoint + b"|conservative-meter-WAL-v1|" + meter)
+        denials[str(uid)] = scoped_digest(fence, checkpoint, streams, births, aliases)
 
     assert covered == set(tails), "SQL committed stream outside complete signed roster"
     assert ledger == expected, "retired private ledger differs from exact committed SQL bytes or scoped denial"

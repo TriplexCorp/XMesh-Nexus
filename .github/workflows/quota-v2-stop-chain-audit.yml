@@ -4,6 +4,7 @@ on:
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
       - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/quota_v2_meter_journal.py'
       - 'scripts/quota_v2_outcome_ledger.sql'
       - 'scripts/quota_v2_outcome_ledger.py'
       - 'backend/src/quota_wal_transport/outcome_replay.rs'
@@ -32,6 +33,7 @@ on:
     paths:
       - 'scripts/quota_v2_stop_chain_audit.py'
       - 'scripts/quota_v2_outcome_audit.py'
+      - 'scripts/quota_v2_meter_journal.py'
       - 'scripts/quota_v2_outcome_ledger.sql'
       - 'scripts/quota_v2_outcome_ledger.py'
       - 'backend/src/quota_wal_transport/outcome_replay.rs'

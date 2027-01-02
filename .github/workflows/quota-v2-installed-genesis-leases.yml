@@ -29,6 +29,7 @@ on:
       - 'scripts/quota_v2_installed_meter_retirement.py'
       - 'scripts/quota_v2_meter_retirement_guest.py'
       - 'scripts/quota_v2_retirement_evidence.py'
+      - 'scripts/quota_v2_meter_journal.py'
       - 'scripts/quota_v2_retirement_possession.py'
       - 'scripts/quota_v2_meter_patch_projection.py'
       - 'scripts/test-quota-v2-retirement-possession.py'

@@ -11,6 +11,7 @@ import unittest
 import uuid
 from unittest import mock
 
+import quota_v2_meter_journal as wal
 import quota_v2_retirement_evidence as ev
 from quota_v2_installed_genesis_lease import canonical
 
@@ -95,7 +96,7 @@ class EvidenceTests(unittest.TestCase):
             ev.verify_record(record, {"signedWalReadbackSha256":"0"*64},
                              self.expected,1000,1500)
 
-    def ledger_fixture(self):
+    def ledger_fixture(self, *, duplicate=False):
         main = "xmesh-u100--vless-main"
         caps = {}
         for uid in (100, 101):
@@ -117,7 +118,7 @@ class EvidenceTests(unittest.TestCase):
             step = dict(schemaVersion=1,runtimeId=self.runtime,email=main,direction=direction,
                         sequence=1,previousBytes=0,nextBytes=amount,previousDigest="0"*64,digest="")
             step["digest"] = digest(wire(step))
-            streams[name] = wire(step)
+            streams[name] = wire(step) * (2 if duplicate and sequence == 1 else 1)
             birth = dict(schemaVersion=1,sequence=sequence,filename=name,runtimeId=self.runtime,
                          email=main,direction=direction,firstWalDigest=step["digest"],
                          previousDigest=previous,digest="")
@@ -148,6 +149,58 @@ class EvidenceTests(unittest.TestCase):
         manifest = [{"filename":name,"sha256":digest(raw)} for name,raw in sorted(ledger.items())]
         result = dict(durableUserDenials=denials,retiredLedgerSha256=digest(canonical(manifest)))
         return ledger,caps,streams,inventory,result
+
+    def test_same_tail_and_matching_manifest_cannot_hide_duplicated_charge(self):
+        # Both the SQL and disk copies include the duplicate. All outer hashes match.
+        with self.assertRaisesRegex(ValueError, "sequence"):
+            ev.verify_ledger(*self.ledger_fixture(duplicate=True), self.node, self.runtime)
+
+    def test_multi_batch_wal_and_rehashed_discontinuities(self):
+        _, _, original, inventory, _ = self.ledger_fixture()
+        name = next(iter(original))
+        first = json.loads(original[name])
+
+        def signed_line(row, **changes):
+            new = dict(row, **changes)
+            new["digest"] = digest(wire(dict(new, digest="")))
+            return wire(new)
+
+        second = dict(first, sequence=2, previousBytes=11, nextBytes=19,
+                      previousDigest=first["digest"])
+        line = signed_line(second)
+        combined = original[name] + line
+        streams = {**original, name: combined}
+        tail = json.loads(inventory.splitlines()[-1])["digest"]
+        _, counters = wal.verify_streams(inventory, streams, self.runtime, inventory_tail=tail)
+        self.assertEqual(counters[first["email"], "uplink"], 19)
+        head = json.loads(line)["digest"]
+        wal.verify_batch(line, 2, 2, head, 19)
+        wal.verify_batch(combined, 1, 2, head, 19)
+        for args in ((1, 2, head, 19), (2, 2, first["digest"], 19), (2, 2, head, 11),
+                     (3, 3, head, 19)):
+            with self.subTest(batch=args), self.assertRaises(ValueError):
+                wal.verify_batch(line, *args)
+        for change in (dict(sequence=3), dict(schemaVersion=True), dict(previousBytes=11.0),
+                       dict(previousBytes=10), dict(nextBytes=11), dict(nextBytes=2**63),
+                       dict(runtimeId="c"*64), dict(email="xmesh-u101--vless-main"),
+                       dict(direction="downlink"), dict(previousDigest="f"*64)):
+            bad = original[name] + signed_line(second, **change)
+            with self.subTest(step=change), self.assertRaises(ValueError):
+                wal.verify_streams(inventory, {**streams, name: bad}, self.runtime)
+        for bad in (combined[:-1], combined.replace(b'"nextBytes":11', b'"nextBytes":10'),
+                    combined.replace(b'{"schemaVersion":1', b'{"schemaVersion":1,"schemaVersion":1'),
+                    combined.replace(b'\n', b'\r\n'), b'', b' ' * 2049 + b'\n'):
+            with self.assertRaises(ValueError):
+                wal.verify_streams(inventory, {**streams, name: bad}, self.runtime)
+        with self.assertRaisesRegex(ValueError, "inventory tail"):
+            wal.verify_streams(inventory, streams, self.runtime, inventory_tail="0"*64)
+        one, two = inventory.splitlines(keepends=True)
+        for change in (dict(sequence=4), dict(previousDigest="f"*64), dict(firstWalDigest="0"*64),
+                       dict(filename=name), dict(runtimeId="c"*64), dict(direction="invalid")):
+            with self.subTest(birth=change), self.assertRaises(ValueError):
+                wal.verify_streams(one + signed_line(json.loads(two), **change), streams, self.runtime)
+        with self.assertRaisesRegex(ValueError, "unindexed"):
+            wal.verify_streams(one, streams, self.runtime)
 
     def test_independent_exact_sql_byte_reconstruction_including_unspent_user(self):
         ledger,caps,streams,inventory,result = self.ledger_fixture()
